@@ -1,6 +1,8 @@
 // Step 2 of Google sign-in: Google redirects here with a one-time code.
 // We exchange it for the user's identity and set a signed session cookie.
-import { sign, sessionCookie, readState, clearStateCookie, baseUrl } from '../../lib/session.js';
+import { sign, sessionCookie, readState, clearStateCookie, baseUrl, userKey } from '../../lib/session.js';
+import { db } from '../../lib/db.js';
+import { recordLogin } from '../../lib/track.js';
 
 export default async function handler(req, res) {
   const base = baseUrl(req);
@@ -47,7 +49,11 @@ export default async function handler(req, res) {
     const allowed = (process.env.ALLOWED_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (allowed.length && !allowed.includes(u.email.toLowerCase())) return fail('not_allowed');
 
-    const token = sign({ sub: u.sub, email: u.email, name: u.name || '', picture: u.picture || '' });
+    const session = { sub: u.sub, email: u.email, name: u.name || '', picture: u.picture || '' };
+    const token = sign(session);
+    // Record the sign-up / login for the owner's stats page. Never blocks sign-in if the database is down.
+    const sql = await db().catch((e) => { console.error('[callback/db]', e); return null; });
+    await recordLogin(sql, session, userKey(session));
     res.setHeader('Set-Cookie', [sessionCookie(token, secure), clearStateCookie(secure)]);
     res.statusCode = 302;
     res.setHeader('Location', '/');

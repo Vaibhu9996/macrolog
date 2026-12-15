@@ -30,6 +30,8 @@ export default async function handler(req, res) {
       if (body.confirm !== 'DELETE') return fail(res, 400, 'confirm_required');
       await sql`DELETE FROM app_state WHERE user_key = ${USER}`;
       await sql`DELETE FROM rate_limits WHERE user_key = ${USER}`;
+      await sql`DELETE FROM usage_daily WHERE user_key = ${USER}`;
+      await sql`DELETE FROM users WHERE user_key = ${USER}`;
       res.setHeader('Set-Cookie', clearSessionCookie(baseUrl(req).startsWith('https')));
       return res.status(200).json({ ok: true });
     }
