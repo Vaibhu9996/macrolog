@@ -356,11 +356,15 @@ const ICONS = {
   profile:p=>I('<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0116 0"/>',p),
   logout:s=>I('<path d="M15 4h3a2 2 0 012 2v12a2 2 0 01-2 2h-3M10 17l-5-5 5-5M5 12h11"/>',s),
   trendDown:s=>I('<path d="M3 7l6 6 4-4 8 8"/><path d="M15 17h6v-6"/>',s),
+  mic:s=>I('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/>',s),
+  barcode:s=>I('<path d="M3 7V5a2 2 0 012-2h2M17 3h2a2 2 0 012 2v2M21 17v2a2 2 0 01-2 2h-2M7 21H5a2 2 0 01-2-2v-2"/><path d="M7 8v8M10 8v8M13.5 8v8M17 8v8"/>',s),
+  stack:s=>I('<path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/>',s),
+  bookmark:s=>I('<path d="M6 4h12v17l-6-4-6 4z"/>',s),
   camera:s=>I('<path d="M4 8h3l2-3h6l2 3h3a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V9a1 1 0 011-1z"/><circle cx="12" cy="13" r="3.5"/>',s),
 };
 
 /* ───────────────── state ───────────────── */
-const state = { date:todayKey(), day:emptyDay(), targets:{...DEFAULT_TARGETS}, maintenance:DEFAULT_MAINTENANCE, favorites:[], recents:[], profile:null, waterGoal:DEFAULT_WATER, tab:"today", user:null };
+const state = { date:todayKey(), day:emptyDay(), targets:{...DEFAULT_TARGETS}, maintenance:DEFAULT_MAINTENANCE, favorites:[], recents:[], meals:[], profile:null, waterGoal:DEFAULT_WATER, tab:"today", user:null };
 
 function loadDay(){ state.day = store.get("day:"+state.date) || emptyDay(); }
 function saveDay(){ store.set("day:"+state.date, state.day); }
@@ -404,6 +408,133 @@ function toggleFav(it){
   store.set("favorites", state.favorites); render();
 }
 let lastMeal = mealForNow();
+
+/* ───────────────── saved meals ───────────────── */
+// Kept small so all saved meals fit in one 64 KB storage value.
+const MAX_MEALS=25, MAX_MEAL_ITEMS=15;
+function mealSum(m){ return m.items.reduce((t,i)=>({calories:t.calories+(+i.calories||0), protein:t.protein+(+i.protein||0)}),{calories:0,protein:0}); }
+function mealMeta(m){ const t=mealSum(m); return `${m.items.length} ${m.items.length===1?"item":"items"} · ${Math.round(t.calories)} kcal · ${Math.round(t.protein)}g protein`; }
+function upsertMeal(meal){
+  const m={id:meal.id||newId(), name:(String(meal.name||"").trim()||"My meal").slice(0,40), items:meal.items.slice(0,MAX_MEAL_ITEMS).map(snapOf)};
+  state.meals = state.meals.some(x=>x.id===m.id) ? state.meals.map(x=>x.id===m.id?m:x) : [m, ...state.meals].slice(0,MAX_MEALS);
+  store.set("meals", state.meals); return m;
+}
+function deleteMeal(id){ state.meals=state.meals.filter(m=>m.id!==id); store.set("meals", state.meals); }
+function addItems(mealKey, items, msg){
+  if(!store.get("hintDone")) store.set("hintDone",true);
+  state.day[mealKey]=[...state.day[mealKey], ...items.map(i=>({...snapOf(i), id:newId()}))];
+  saveDay(); render(); toast(msg||`Added to ${MEAL_BY[mealKey].label}`);
+}
+function logMeal(mealKey, m){ addItems(mealKey, m.items, `${m.name} added to ${MEAL_BY[mealKey].label}`); }
+function suggestMealName(base){
+  const names=new Set(state.meals.map(m=>m.name.toLowerCase()));
+  if(!names.has(base.toLowerCase())) return base;
+  for(let n=2;n<50;n++){ if(!names.has(`${base} ${n}`.toLowerCase())) return `${base} ${n}`; }
+  return base;
+}
+
+/* Editable list of food items: used for typed/spoken meals and saved meals.
+   Each row keeps per-unit values so changing the amount scales every macro. */
+const MK=["calories","protein","carbs","fats","fiber"];
+const MK_LABEL={calories:"kcal",protein:"Protein",carbs:"Carbs",fats:"Fats",fiber:"Fiber"};
+const fmtQty = q => String(Math.round(q*100)/100);
+const isWeightUnit = u => /^(g|gm|gms|gram|grams|ml)$/i.test(String(u||"").trim());
+function toRow(it){
+  let qty, unit, numbered=true;
+  if(it.qty!=null){ qty=+it.qty||1; unit=String(it.unit||"").trim(); }
+  else { const m=String(it.qtyLabel||"").match(/^\s*(\d+(?:\.\d+)?)\s*(.*)$/); if(m){ qty=parseFloat(m[1])||1; unit=m[2].trim(); } else { qty=1; unit=String(it.qtyLabel||"").trim(); numbered=false; } }
+  const base={}; MK.forEach(k=>base[k]=(+it[k]||0)/qty);
+  return {name:String(it.name||"Food"), qty, unit, numbered, base};
+}
+function rowVals(r){ const o={}; MK.forEach(k=>o[k]=r.base[k]*r.qty); return o; }
+function rowLabel(r){
+  if(r.numbered) return `${fmtQty(r.qty)} ${r.unit}`.trim();
+  return r.qty===1 ? (r.unit||"1 serving") : `${fmtQty(r.qty)} × ${r.unit||"serving"}`;
+}
+function rowSnap(r){ const v=rowVals(r); MK.forEach(k=>v[k]=round(v[k])); return snapOf({name:((r.name||"").trim()||"Food").slice(0,60), qtyLabel:rowLabel(r).slice(0,30), ...v}); }
+function stepQty(r, dir){
+  if(isWeightUnit(r.unit)) return Math.max(5, Math.round(r.qty+25*dir));
+  if(dir<0) return r.qty<=1 ? Math.max(0.5, r.qty-0.5) : (r.qty%1 ? Math.floor(r.qty) : r.qty-1);
+  return r.qty<1 ? r.qty+0.5 : (r.qty%1 ? Math.ceil(r.qty) : r.qty+1);
+}
+function rowsTotal(rows){ const t={calories:0,protein:0}; rows.forEach(r=>{ const v=rowVals(r); t.calories+=v.calories; t.protein+=v.protein; }); return t; }
+function totalHtml(rows){ const t=rowsTotal(rows); return `<span>${rows.length} ${rows.length===1?"item":"items"}</span><span>${fmt(t.calories)} kcal · ${Math.round(t.protein)}g protein</span>`; }
+function rowKc(r){ const v=rowVals(r); return `${Math.round(v.calories)} kcal · ${round(v.protein)}g P`; }
+function editorHtml(rows, open){
+  if(!rows.length) return `<div class="nores" style="padding:18px 10px">No items left. Start over to try again.</div>`;
+  return rows.map((r,i)=>{ const v=rowVals(r); return `<div class="pi" data-row="${i}">
+    <div class="pi-top"><input class="pi-name" data-name="${i}" value="${esc(r.name)}" maxlength="60" aria-label="Food name">
+      <button class="pi-rm pressable" data-rm="${i}" aria-label="Remove ${esc(r.name)}">${ICONS.x(15)}</button></div>
+    <div class="pi-bot">
+      <div class="pi-step"><button class="pressable" data-dq="-1" data-i="${i}" aria-label="Less">${ICONS.minus(14)}</button><span class="pi-q num">${fmtQty(r.qty)}</span><button class="pressable" data-dq="1" data-i="${i}" aria-label="More">${ICONS.plus(14)}</button></div>
+      <span class="pi-unit">${esc(r.unit||"")}</span>
+      <button class="pi-kc num pressable" data-more="${i}" aria-expanded="${open===i}" aria-label="Edit nutrition"><span id="pikc${i}">${rowKc(r)}</span>${ICONS.chevD(13)}</button>
+    </div>
+    ${open===i?`<div class="pi-macros">${MK.map(k=>`<label>${MK_LABEL[k]}<input type="number" inputmode="decimal" data-mk="${k}" data-i="${i}" value="${k==="calories"?Math.round(v[k]):round(v[k])}"></label>`).join("")}</div>`:""}
+  </div>`; }).join("");
+}
+/* Wire an editor inside `box`. ed = {rows, open}. onChange runs after any change. */
+function bindEditor(box, ed, onChange){
+  const redraw=()=>{ box.innerHTML=editorHtml(ed.rows, ed.open); onChange(); };
+  box.addEventListener("click", e=>{
+    const rm=e.target.closest("[data-rm]"); if(rm){ ed.rows.splice(+rm.dataset.rm,1); ed.open=-1; redraw(); return; }
+    const dq=e.target.closest("[data-dq]"); if(dq){ const r=ed.rows[+dq.dataset.i]; r.qty=stepQty(r, parseInt(dq.dataset.dq)); redraw(); return; }
+    const mo=e.target.closest("[data-more]"); if(mo){ const i=+mo.dataset.more; ed.open=ed.open===i?-1:i; redraw(); }
+  });
+  box.addEventListener("input", e=>{
+    const t=e.target;
+    if(t.dataset.name!=null){ ed.rows[+t.dataset.name].name=t.value; onChange(); return; }
+    if(t.dataset.mk){ const r=ed.rows[+t.dataset.i]; r.base[t.dataset.mk]=Math.max(0,parseFloat(t.value)||0)/(r.qty||1);
+      const kc=document.getElementById("pikc"+t.dataset.i); if(kc) kc.textContent=rowKc(r); onChange(); }
+  });
+}
+
+/* Save a set of items as a meal (from Today). */
+function openSaveMeal(items, base){
+  const name=suggestMealName(base);
+  openSheet(`<div class="grip"></div>
+    <div class="sheet-head"><div class="sheet-title">Save as a meal</div><button class="sheet-x pressable" data-act="close" aria-label="Close">${ICONS.x(18)}</button></div>
+    <div class="sheet-body">
+      <div class="field"><label>Meal name</label><input id="smName" maxlength="40" value="${esc(name)}"></div>
+      <div class="sm-list">${items.map(i=>`<div class="sm-row"><span>${esc(i.name)} <small>${esc(i.qtyLabel)}</small></span><span class="num">${Math.round(i.calories)} kcal</span></div>`).join("")}</div>
+      <button class="btn-primary pressable" data-act="smSave">${ICONS.bookmark(17)} Save meal</button>
+      <div class="photo-fine">It'll show up in Quick add on Today and at the top of Search, ready to log in one tap.</div>
+    </div>`);
+  sheet.querySelector('[data-act="close"]').addEventListener("click",closeSheet);
+  sheet.querySelector('[data-act="smSave"]').addEventListener("click",()=>{
+    const m=upsertMeal({name:document.getElementById("smName").value, items});
+    closeSheet(); render(); toast(`Saved “${m.name}”`);
+  });
+}
+
+/* Edit or delete a saved meal (from Profile). */
+function openMealEdit(id){
+  const m=state.meals.find(x=>x.id===id); if(!m) return;
+  const ed={rows:m.items.map(toRow), open:-1};
+  let name=m.name, armed=false;
+  openSheet(`<div class="grip"></div>
+    <div class="sheet-head"><div class="sheet-title">Edit saved meal</div><button class="sheet-x pressable" data-act="close" aria-label="Close">${ICONS.x(18)}</button></div>
+    <div class="sheet-body">
+      <div class="field"><label>Meal name</label><input id="meName" maxlength="40" value="${esc(name)}"></div>
+      <div class="pi-list" id="meList">${editorHtml(ed.rows, ed.open)}</div>
+      <div class="pi-total num" id="meTotal">${totalHtml(ed.rows)}</div>
+      <button class="btn-primary pressable" data-act="meSave">${ICONS.check(17)} Save changes</button>
+      <button class="btn-danger pressable" data-act="meDel">${ICONS.trash(15)} Delete this meal</button>
+    </div>`, "tall");
+  const upd=()=>{ document.getElementById("meTotal").innerHTML=totalHtml(ed.rows); };
+  bindEditor(document.getElementById("meList"), ed, upd);
+  document.getElementById("meName").addEventListener("input",e=>{ name=e.target.value; });
+  sheet.querySelector('[data-act="close"]').addEventListener("click",closeSheet);
+  sheet.querySelector('[data-act="meSave"]').addEventListener("click",()=>{
+    if(!ed.rows.length){ deleteMeal(id); closeSheet(); render(); toast("Meal deleted"); return; }
+    upsertMeal({id, name, items:ed.rows.map(rowSnap)}); closeSheet(); render(); toast("Meal saved");
+  });
+  const del=sheet.querySelector('[data-act="meDel"]');
+  del.addEventListener("click",()=>{
+    if(!armed){ armed=true; del.innerHTML=`${ICONS.trash(15)} Tap again to delete`; return; }
+    deleteMeal(id); closeSheet(); render(); toast("Meal deleted");
+  });
+}
 
 /* ───────────────── suggestion engine ───────────────── */
 function suggestIdeas(t){
@@ -626,9 +757,13 @@ function renderToday(){
   const t=totalsOf(state.day);
   const isToday=state.date===todayKey();
 
-  const favHtml = state.favorites.length ? `
-    <div class="block-head"><span class="bt">Quick add</span><span class="bs">Your favourites</span></div>
-    <div class="fav-scroll">${state.favorites.map((f,i)=>
+  const mealChips = state.meals.map(m=>{ const tt=mealSum(m); return `<button class="fav-chip meal-chip pressable" data-act="mealAdd" data-id="${esc(m.id)}" aria-label="Add ${esc(m.name)}">
+        <span class="fplus">${ICONS.stack(15)}</span>
+        <span><span class="fn">${esc(m.name)}</span><span class="fc num">${m.items.length} ${m.items.length===1?"item":"items"} · ${Math.round(tt.calories)} kcal</span></span>
+      </button>`; }).join("");
+  const favHtml = (state.favorites.length || state.meals.length) ? `
+    <div class="block-head"><span class="bt">Quick add</span><span class="bs">${state.meals.length&&state.favorites.length?"Saved meals and favourites":state.meals.length?"Your saved meals":"Your favourites"}</span></div>
+    <div class="fav-scroll">${mealChips}${state.favorites.map((f,i)=>
       `<button class="fav-chip pressable" data-act="favAdd" data-i="${i}" aria-label="Add ${esc(f.name)}">
         <span class="fplus">${ICONS.plus(15)}</span>
         <span><span class="fn">${esc(f.name.split("(")[0].trim())}</span><span class="fc num">${Math.round(f.calories)} kcal · ${Math.round(f.protein)}g protein</span></span>
@@ -649,7 +784,8 @@ function renderToday(){
           <span class="fi-info"><span class="fi-name" style="display:block">${esc(it.name)}${isFav(it)?`<span class="fi-star">${ICONS.starFill(13)}</span>`:""}</span>
             <span class="fi-meta num" style="display:block">${esc(it.qtyLabel)} · C${round(it.carbs)} F${round(it.fats)}</span></span>
           <span class="fi-kcal num">${Math.round(it.calories)} kcal<small>${round(it.protein)}g protein</small></span>
-        </button>`).join("");
+        </button>`).join("")
+        + (items.length>=2 ? `<button class="meal-save pressable" data-act="saveMealFrom" data-meal="${m.key}">${ICONS.bookmark(14)} Save as a meal</button>` : "");
     return `<div class="meal">
       <div class="meal-head">
         <button class="meal-tap pressable" data-act="add" data-meal="${m.key}">
@@ -1045,6 +1181,14 @@ function openOnboarding(){
 }
 
 /* ───────────────── RENDER: Profile (targets + account) ───────────────── */
+function savedMealsCard(){
+  const list = state.meals.length
+    ? `<div class="menu-list">${state.meals.map(m=>`<button class="menu-item pressable" data-act="editMeal" data-id="${esc(m.id)}">
+        <span class="mi">${ICONS.stack(16)}</span><span class="mi-t"><span style="display:block">${esc(m.name)}</span><span class="mi-s num">${esc(mealMeta(m))}</span></span>
+        <span class="chev">${ICONS.chevR(16)}</span></button>`).join("")}</div>`
+    : `<div class="about">Save foods you eat together, like your usual lunch or a home recipe, and log them in one tap. Describe a meal and turn on <b>Save as a meal</b>, or tap <b>Save as a meal</b> under any meal on Today.</div>`;
+  return `<div class="card"><div class="sec-label">Saved meals${state.meals.length?`<span class="aside">${state.meals.length}</span>`:""}</div>${list}</div>`;
+}
 function renderSettings(){
   const T=state.targets;
   const tabBtns=`<div class="seg" role="tablist">
@@ -1094,11 +1238,12 @@ function renderSettings(){
     ${pageHead("Your goals and account","Profile")}
     ${head}
     <div class="card"><div class="sec-label">Daily targets</div>${tabBtns}${body}</div>
+    ${savedMealsCard()}
     ${account}
     <div class="card">
       <div class="sec-label">About MacroLog</div>
       <div class="about">
-        <b>Your log is saved to your account</b> and syncs across every device you sign in on. Photo estimates are AI-generated, so check them before saving.
+        <b>Your log is saved to your account</b> and syncs across every device you sign in on. Photo and typed-meal estimates are AI-generated, so check them before saving.
         <div style="margin-top:14px;font-weight:600;color:var(--ink)">Add it to your home screen</div>
         <div class="steps">
           <div class="step"><span class="n"></span><span class="t"><b>iPhone:</b> open in Safari, tap <b>Share</b>, then <b>Add to Home Screen</b>.</span></div>
@@ -1147,7 +1292,7 @@ const TOUR=[
   {sel:".fab", t:"Snap a meal", s:"Tap here any time to photograph your plate. We estimate calories and macros, and you check them before saving."},
   {sel:".plate", t:"Your day at a glance", s:"How many calories you have left, against your target and what your body burns."},
   {sel:".mtile.hero-p", t:"Protein comes first", s:"Your protein target is front and centre. Carbs, fats and fiber sit right below it."},
-  {sel:".meal-add", t:"Add to a meal", s:"Search 200+ foods from dosa to dal, pick a portion, or type in your own."},
+  {sel:".meal-add", t:"Add to a meal", s:"Type or say it, Hinglish welcome: “2 roti, 1 katori dal”. Or scan a packet's barcode, or search 200+ foods. Save meals you repeat for one-tap logging."},
   {sel:".suggest", t:"Not sure what to eat?", s:"We'll suggest foods that close your protein gap without blowing your calories."},
   {sel:".week", t:"Move between days", s:"Tap a day to see or edit it. The ring under each date fills as you log."},
   {sel:".tabbar", t:"Track your progress", s:"Trends shows your week and weight. Review scores each day. Profile holds your targets."},
@@ -1226,8 +1371,12 @@ function fabHint(){
 /* ───────────────── sheets ───────────────── */
 const scrim=document.getElementById("scrim");
 const sheet=document.getElementById("sheet");
-function openSheet(html, cls){ sheet.className="sheet"+(cls?" "+cls:""); sheet.innerHTML=html; scrim.classList.add("on"); }
-function closeSheet(){ scrim.classList.remove("on"); }
+// sheetGen changes whenever a sheet opens, so late async results can tell their sheet is gone.
+// sheetCleanup stops anything a sheet started (camera, microphone).
+let sheetGen=0, sheetCleanup=null;
+function runSheetCleanup(){ if(sheetCleanup){ const f=sheetCleanup; sheetCleanup=null; try{ f(); }catch(e){} } }
+function openSheet(html, cls){ runSheetCleanup(); sheetGen++; sheet.className="sheet"+(cls?" "+cls:""); sheet.innerHTML=html; scrim.classList.add("on"); }
+function closeSheet(){ runSheetCleanup(); sheetGen++; scrim.classList.remove("on"); }
 scrim.addEventListener("click", e=>{ if(e.target===scrim) closeSheet(); });
 
 /* Downscale a photo on-device before upload (fast, keeps the request small). */
@@ -1246,9 +1395,132 @@ function resizeImage(file, max=1024, q=0.82){
 }
 
 /* Add-food sheet */
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const SAY_EXAMPLES=["2 roti, 1 katori dal, paneer sabzi","1 plate rajma chawal","chai with 2 Marie biscuits","3 idli, sambar, coconut chutney"];
+const BC_FORMATS=["ean_13","ean_8","upc_a","upc_e"];
+let detectorP=null;
+function loadScript(src){
+  return new Promise((res,rej)=>{ const s=document.createElement("script"); s.src=src; s.onload=()=>res(); s.onerror=()=>rej(new Error("load")); document.head.appendChild(s); });
+}
+/* Returns a function(video) → barcode text or null. Uses the browser's own BarcodeDetector
+   (Chrome on Android) and falls back to the bundled ZXing decoder (iPhone, desktop). */
+function getDetector(){
+  if(detectorP) return detectorP;
+  detectorP=(async()=>{
+    if("BarcodeDetector" in window){
+      try{
+        const sup=await window.BarcodeDetector.getSupportedFormats();
+        const fm=BC_FORMATS.filter(f=>sup.includes(f));
+        if(fm.length){ const bd=new window.BarcodeDetector({formats:fm});
+          return async v=>{ if(v.readyState<2) return null; const r=await bd.detect(v); return r[0]?r[0].rawValue:null; }; }
+      }catch(e){}
+    }
+    if(!window.ZXing) await loadScript("/vendor/zxing.min.js");
+    const Z=window.ZXing; if(!Z) return null;
+    const hints=new Map();
+    hints.set(Z.DecodeHintType.POSSIBLE_FORMATS,[Z.BarcodeFormat.EAN_13,Z.BarcodeFormat.EAN_8,Z.BarcodeFormat.UPC_A,Z.BarcodeFormat.UPC_E]);
+    hints.set(Z.DecodeHintType.TRY_HARDER,true);
+    const reader=new Z.MultiFormatReader(); reader.setHints(hints);
+    const c=document.createElement("canvas"); const ctx=c.getContext("2d",{willReadFrequently:true});
+    return async v=>{
+      const w=v.videoWidth, h=v.videoHeight; if(v.readyState<2||!w) return null;
+      const cw=Math.round(w*0.86), ch=Math.round(h*0.5); c.width=cw; c.height=ch;
+      ctx.drawImage(v,(w-cw)/2,(h-ch)/2,cw,ch,0,0,cw,ch);
+      try{ const r=reader.decodeWithState(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(c)))); return r?r.getText():null; }
+      catch(e){ return null; }
+    };
+  })().catch(()=>{ detectorP=null; return null; });
+  return detectorP;
+}
+function myBarcodes(){ const b=store.get("barcodes"); return b&&typeof b==="object"?b:{}; }
+function saveMyBarcode(code, food){
+  const all={...myBarcodes()}; delete all[code]; all[code]=food;
+  const keys=Object.keys(all); while(keys.length>200){ delete all[keys.shift()]; }
+  store.set("barcodes", all);
+}
+
+/* Add-food sheet */
 function openAdd(mealKey, startMode){
   let cur=mealKey; lastMeal=cur;
-  const addState={view:"search", q:"", picked:null, qty:100, mode:startMode||"search", photo:{step:"pick", preview:"", est:null, error:"", hint:""}};
+  runSheetCleanup(); const gen=++sheetGen;
+  const addState={view:"search", q:"", picked:null, qty:100, mode:startMode||"search", photo:{step:"pick", preview:"", est:null, error:"", hint:""},
+    say:{step:"input", text:"", rows:[], open:-1, error:"", left:null, save:false, saveName:""},
+    scan:{step:"camera", code:"", error:"", camMsg:"", manual:null}};
+  const live=()=>gen===sheetGen;
+  // microphone
+  let rec=null, listening=false;
+  function stopMic(){ if(rec){ try{ rec.stop(); }catch(e){} } }
+  function toggleMic(){
+    if(listening){ stopMic(); return; }
+    const s=addState.say, before=(s.text||"").trim();
+    rec=new SpeechRec(); rec.lang=store.get("speechLang")||"en-IN"; rec.interimResults=true; rec.continuous=false; rec.maxAlternatives=1;
+    rec.onresult=e=>{ let t=""; for(let i=0;i<e.results.length;i++) t+=e.results[i][0].transcript;
+      s.text=((before?before+", ":"")+t.trim()).slice(0,300); const ta=document.getElementById("sayIn"); if(ta) ta.value=s.text; };
+    rec.onerror=e=>{ s.error = e.error==="not-allowed"||e.error==="service-not-allowed" ? "Microphone access is off. Allow it in your browser settings, or type instead."
+      : e.error==="no-speech" ? "Didn't catch that. Tap the mic and try again."
+      : e.error==="network" ? "Voice needs an internet connection. You can type instead." : ""; };
+    rec.onend=()=>{ listening=false; rec=null; if(live() && addState.mode==="say" && addState.say.step==="input") mount(); };
+    try{ rec.start(); listening=true; s.error=""; mount(); }catch(e){ listening=false; rec=null; }
+  }
+  // camera
+  let camStream=null, scanTimer=null;
+  function stopCam(){ clearTimeout(scanTimer); scanTimer=null; if(camStream){ camStream.getTracks().forEach(t=>t.stop()); camStream=null; } }
+  async function startCam(){
+    const msg=t=>{ addState.scan.camMsg=t; const m=document.getElementById("scanMsg"); if(m) m.textContent=t; };
+    const box=document.getElementById("scanBox");
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){ box&&box.classList.add("off"); msg("This browser can't open the camera. Type the number below."); return; }
+    let stream;
+    try{ stream=await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:{ideal:"environment"}, width:{ideal:1280}, height:{ideal:720}}}); }
+    catch(e){ box&&box.classList.add("off"); msg(e&&e.name==="NotAllowedError" ? "Camera access is off. Allow it in your browser settings, or type the number below." : "Couldn't open the camera. Type the number below."); return; }
+    if(!live() || addState.mode!=="scan" || addState.view!=="search" || addState.scan.step!=="camera" || camStream){ stream.getTracks().forEach(t=>t.stop()); return; }
+    camStream=stream;
+    const v=document.getElementById("scanVid"); if(!v){ stopCam(); return; }
+    v.srcObject=stream; try{ await v.play(); }catch(e){}
+    msg("Point at the barcode");
+    const detect=await getDetector();
+    if(!detect){ msg("Scanning isn't supported in this browser. Type the number below."); return; }
+    const loop=async()=>{ if(!camStream) return;
+      let code=null; try{ code=await detect(v); }catch(e){}
+      code=code?String(code).replace(/\D/g,""):"";
+      if(code.length>=8 && code.length<=14 && camStream){ stopCam(); if(navigator.vibrate) navigator.vibrate(40); lookupCode(code); return; }
+      scanTimer=setTimeout(loop, 200); };
+    loop();
+  }
+  async function lookupCode(code){
+    const sc=addState.scan; sc.code=code; sc.error="";
+    const mine=myBarcodes()[code];
+    if(mine){ openScanned(mine, code, "mine"); return; }
+    sc.step="looking"; mount();
+    try{
+      const r=await fetch("/api/barcode?code="+encodeURIComponent(code),{credentials:"same-origin"});
+      const j=await r.json().catch(()=>({}));
+      if(!live()) return;
+      if(!r.ok){ sc.step="camera"; sc.error=j.message||"Couldn't look that up. Try again."; mount(); return; }
+      const p=j.product||{};
+      const full=p.brand && p.name && !p.name.toLowerCase().includes(p.brand.toLowerCase()) ? `${p.brand} ${p.name}` : (p.name||"");
+      if(j.found && j.complete){ openScanned({name:full.slice(0,70), per:100, ...p.per100, serving:p.servingGrams||null}, code, "off"); return; }
+      sc.manual={name:j.found?full.slice(0,70):"", per:p.per100||null, serving:p.servingGrams||"", why:j.found?"partial":"missing"};
+      sc.step="manual"; mount();
+    }catch(e){ if(!live()) return; sc.step="camera"; sc.error="You seem to be offline. Try again when you're connected."; mount(); }
+  }
+  function openScanned(food, code, source){
+    addState.picked={...food, tag:"", code, source, fromScan:true};
+    addState.qty=food.serving||100; addState.view="portion"; mount();
+  }
+  async function runParse(){
+    const s=addState.say, text=(s.text||"").trim().slice(0,300);
+    if(!text){ s.error="Type or say what you ate first."; mount(); return; }
+    stopMic(); s.step="parsing"; s.error=""; mount();
+    try{
+      const r=await fetch("/api/parse",{method:"POST", credentials:"same-origin", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text})});
+      const j=await r.json().catch(()=>({}));
+      if(!live()) return;
+      if(!r.ok || !Array.isArray(j.items)){ s.step="input"; s.error=j.message||"Couldn't work that out. Try again."; mount(); return; }
+      s.rows=j.items.map(toRow); s.open=-1; s.left=j.remainingToday; s.step="result";
+      s.saveName=suggestMealName(`My ${MEAL_BY[cur].label.toLowerCase()}`); mount();
+    }catch(e){ if(!live()) return; s.step="input"; s.error="You seem to be offline. Try again when you're connected."; mount(); }
+  }
+  sheetCleanup=()=>{ stopMic(); stopCam(); };
 
   function shell(inner){
     return `<div class="grip"></div>
@@ -1261,7 +1533,7 @@ function openAdd(mealKey, startMode){
   function results(q){
     const s=q.trim().toLowerCase();
     const r=FOODS.filter(f=>!s||f.name.toLowerCase().includes(s)||f.tag.includes(s)||(TAG_LABEL[f.tag]||"").toLowerCase().includes(s)).slice(0,50);
-    if(!r.length) return `<div class="nores">No match for “${esc(q)}”.<br>Snap a photo or use Custom to add it yourself.</div>`;
+    if(!r.length) return `<div class="nores">No match for “${esc(q)}”.<br>Describe it, snap a photo, or use Custom to add it yourself.</div>`;
     return r.map(f=>{
       const idx=FOODS.indexOf(f); const ts=TAG_STYLE[f.tag]||TAG_QUIET;
       return `<button class="litem pressable" data-pick="${idx}">
@@ -1271,25 +1543,33 @@ function openAdd(mealKey, startMode){
       </button>`;
     }).join("");
   }
+  function topHtml(q){
+    const s=q.trim().toLowerCase();
+    const meals=state.meals.filter(m=>!s||m.name.toLowerCase().includes(s)).slice(0,8);
+    const mealsHtml=meals.length ? `<div class="recent-head">${ICONS.stack(12)} Saved meals</div>`+meals.map(m=>
+      `<button class="litem pressable" data-meallog="${esc(m.id)}">
+        <div><div class="fi-name">${esc(m.name)}</div><div class="fi-meta num">${esc(mealMeta(m))}</div></div>
+        <span class="ladd">${ICONS.plus(16)}</span></button>`).join("") : "";
+    const rec=recentsHtml(q);
+    return mealsHtml+rec+((mealsHtml||rec)?`<div class="recent-head" style="margin-top:14px">All foods</div>`:"");
+  }
   function recentsHtml(q){
     if(q.trim() || !state.recents.length) return "";
-    return `<div class="recent-head">${ICONS.clock(12)} Recent</div>`+state.recents.slice(0,6).map((r,i)=>
+    return `<div class="recent-head" ${state.meals.length?'style="margin-top:14px"':""}>${ICONS.clock(12)} Recent</div>`+state.recents.slice(0,6).map((r,i)=>
       `<button class="litem pressable" data-recent="${i}">
         <div><div class="fi-name">${esc(r.name)}</div>
           <div class="fi-meta num">${esc(r.qtyLabel)} · ${Math.round(r.calories)} kcal · <b style="color:var(--protein-ink);font-weight:600">${round(r.protein)}g protein</b></div></div>
         <span class="ladd">${ICONS.plus(16)}</span>
-      </button>`).join("")+`<div class="recent-head" style="margin-top:14px">All foods</div>`;
+      </button>`).join("");
   }
   function searchView(){
-    return `<div class="seg">
-        <button class="${addState.mode==="photo"?"on":""}" data-mode="photo">${ICONS.camera(15)} Photo</button>
-        <button class="${addState.mode==="search"?"on":""}" data-mode="search">${ICONS.search(15)} Search</button>
-        <button class="${addState.mode==="custom"?"on":""}" data-mode="custom">${ICONS.pencil(15)} Custom</button>
-      </div>
+    const modes=[["photo","camera","Photo"],["say","mic","Describe"],["scan","barcode","Scan"],["search","search","Search"],["custom","pencil","Custom"]];
+    return `<div class="modes" role="tablist" aria-label="How to add">${modes.map(([k,ic,l])=>
+        `<button class="pressable ${addState.mode===k?"on":""}" role="tab" aria-selected="${addState.mode===k}" data-mode="${k}">${ICONS[ic](19)}<span>${l}</span></button>`).join("")}</div>
       ${ addState.mode==="search" ? `
         <div class="search">${ICONS.search(16)}<input id="qIn" aria-label="Search foods" placeholder="Search: dosa, paneer, oats, eggs…" value="${esc(addState.q)}"></div>
-        <div class="list" id="resList">${recentsHtml(addState.q)}${results(addState.q)}</div>
-      ` : addState.mode==="photo" ? photoView() : customView() }`;
+        <div class="list" id="resList">${topHtml(addState.q)}${results(addState.q)}</div>
+      ` : addState.mode==="photo" ? photoView() : addState.mode==="say" ? sayView() : addState.mode==="scan" ? scanView() : customView() }`;
   }
   function photoView(){
     const ph=addState.photo;
@@ -1340,6 +1620,70 @@ function openAdd(mealKey, startMode){
       <div class="photo-fine">A photo can't show hidden oil or exact portions, so treat it as a starting point. You'll review it before saving.</div>
     </div>`;
   }
+  function sayView(){
+    const s=addState.say;
+    if(s.step==="parsing") return `<div class="photo-wrap"><div class="say-quote">“${esc(s.text)}”</div>
+      <div class="photo-status"><span class="spin"></span> Working out your meal…</div><div class="photo-fine">Usually takes a few seconds.</div></div>`;
+    if(s.step==="result"){
+      return `<div class="say-quote">“${esc(s.text)}”</div>
+        <div class="photo-conf" style="background:var(--lime-soft);color:var(--lime-ink)">AI estimate · fix any amount before saving</div>
+        <div class="pi-list" id="piList">${editorHtml(s.rows, s.open)}</div>
+        <div class="pi-total num" id="piTotal">${totalHtml(s.rows)}</div>
+        <button class="switch-row pressable" data-act="saveToggle" aria-pressed="${s.save}">
+          <span class="mi">${ICONS.bookmark(16)}</span><span>Save as a meal<span class="sw-s">Log it again later in one tap</span></span><span class="switch"></span></button>
+        ${s.save?`<div class="field"><label>Meal name</label><input id="saveName" maxlength="40" value="${esc(s.saveName)}"></div>`:""}
+        ${typeof s.left==="number"?`<div class="photo-fine" style="margin:0 0 12px">${s.left} AI ${s.left===1?"estimate":"estimates"} left today</div>`:""}
+        <button class="btn-primary pressable ${s.rows.length?"":"dim"}" data-act="addParsed" id="addParsedBtn">${ICONS.check(17)} ${parsedLabel()}</button>
+        <button class="btn-ghost pressable" data-act="sayAgain">${ICONS.rotate(13)} Start over</button>`;
+    }
+    const lang=store.get("speechLang")||"en-IN";
+    return `<div class="say-box ${listening?"live":""}">
+        <textarea id="sayIn" rows="3" maxlength="300" placeholder="2 roti, 1 katori dal, paneer sabzi" aria-label="What did you eat?">${esc(s.text)}</textarea>
+        ${SpeechRec?`<button class="say-mic pressable" data-act="mic" aria-label="${listening?"Stop listening":"Say your meal"}" aria-pressed="${listening}">${ICONS.mic(22)}</button>`:""}
+      </div>
+      <div class="say-meta">${SpeechRec?`<span>${listening?"Listening… tap the mic when you're done":"Type it, or tap the mic and say it"}</span>
+        <div class="say-langs" role="group" aria-label="Speaking language"><button class="${lang==="en-IN"?"on":""}" data-lang="en-IN">English</button><button class="${lang==="hi-IN"?"on":""}" data-lang="hi-IN" lang="hi">हिंदी</button></div>`
+        :`<span>Type it the way you'd say it. Hinglish is fine.</span>`}</div>
+      ${s.error?`<div class="photo-err" role="alert">${esc(s.error)}</div>`:""}
+      <div class="recent-head">Try</div>
+      <div class="chips">${SAY_EXAMPLES.map(x=>`<button class="chip pressable" data-ex="${esc(x)}">${esc(x)}</button>`).join("")}</div>
+      <button class="btn-primary pressable" data-act="parse">${ICONS.spark(17)} Work it out</button>
+      <div class="photo-fine">Uses one of your daily AI estimates, like a photo. You'll check every item before it's saved.</div>`;
+  }
+  function parsedLabel(){
+    const n=addState.say.rows.length;
+    return addState.say.save ? `Save meal and add to ${MEAL_BY[cur].label}` : `Add ${n} ${n===1?"item":"items"} to ${MEAL_BY[cur].label}`;
+  }
+  function scanView(){
+    const sc=addState.scan;
+    if(sc.step==="looking") return `<div class="photo-wrap" style="align-items:center;padding:30px 0">
+      <div class="scan-code num">${ICONS.barcode(14)} ${esc(sc.code)}</div>
+      <div class="photo-status"><span class="spin"></span> Looking it up…</div></div>`;
+    if(sc.step==="manual"){
+      const m=sc.manual||{}, p=m.per||{};
+      const note={missing:"This barcode isn't in the database yet. Add it once from the pack and it'll fill in by itself next time.",
+        partial:"Found the product, but its nutrition is missing. Copy it from the pack once and it'll fill in next time.",
+        edit:"Change anything that doesn't match the pack. We'll use your numbers for this barcode from now on."}[m.why]||"";
+      const nf=[["cal","Calories (kcal)"],["p","Protein g"],["c","Carbs g"],["f","Fats g"],["fib","Fiber g"]];
+      return `<button class="backlink pressable" data-act="scanAgain">${ICONS.chevL(14)} Scan another</button>
+        <div class="scan-note">${note}</div>
+        <div class="scan-code num">${ICONS.barcode(14)} ${esc(sc.code)}</div>
+        <div class="field"><label>Product name</label><input id="mf_name" maxlength="70" placeholder="e.g. Amul Masti Dahi" value="${esc(m.name||"")}"></div>
+        <div class="recent-head" style="margin:4px 2px 8px">Nutrition per 100 g, from the pack</div>
+        <div class="grid2" style="margin-bottom:12px">
+          ${nf.map(([k,l])=>`<div class="field"><label>${l}</label><input type="number" inputmode="decimal" id="mf_${k}" placeholder="0" value="${p[k]!=null?p[k]:""}"></div>`).join("")}
+          <div class="field"><label>1 serving, g (optional)</label><input type="number" inputmode="decimal" id="mf_serving" placeholder="e.g. 30" value="${esc(m.serving||"")}"></div>
+        </div>
+        ${sc.error?`<div class="photo-err" role="alert">${esc(sc.error)}</div>`:""}
+        <button class="btn-primary pressable" data-act="saveManual">${ICONS.check(17)} Save and pick amount</button>`;
+    }
+    return `<div class="scan-box" id="scanBox"><video id="scanVid" playsinline muted autoplay></video>
+        <div class="scan-frame"><i></i></div><div class="scan-msg" id="scanMsg">${esc(sc.camMsg||"Starting camera…")}</div></div>
+      ${sc.error?`<div class="photo-err" role="alert" style="margin-top:12px">${esc(sc.error)}</div>`:""}
+      <div class="field" style="margin-top:14px"><label for="codeIn">Or type the number under the barcode</label>
+        <div class="scan-type"><input id="codeIn" inputmode="numeric" autocomplete="off" maxlength="14" placeholder="8901234567890" value="${esc(sc.code)}"><button class="pressable" data-act="lookup">Look up</button></div></div>
+      <div class="photo-fine">For packaged foods. Nutrition comes from Open Food Facts, a free open database. If a product is missing, you can add it once.</div>`;
+  }
   function customView(){
     const fields=[["calories","Calories"],["protein","Protein g"],["carbs","Carbs g"],["fats","Fats g"],["fiber","Fiber g"]];
     return `<div class="field"><label>Food name</label><input id="cf_name" placeholder="e.g. Veg biryani (1 bowl)"></div>
@@ -1354,12 +1698,14 @@ function openAdd(mealKey, startMode){
   }
   function portionView(food){
     const piece=food.per==="piece";
-    const steps=piece?[1,2,3,4]:[50,100,150,200,250];
+    const steps=piece?[1,2,3,4]:[50,100,150,200,250].filter(x=>x!==food.serving);
     const c=compute(food, addState.qty||0);
-    const chips=steps.map(s=>`<button class="chip ${addState.qty===s?"on":""}" data-q="${s}">${s}${piece?"":" g"}</button>`).join("");
-    return `<button class="backlink pressable" data-act="back">${ICONS.chevL(14)} All foods</button>
+    const servingChip=food.serving?`<button class="chip ${addState.qty===food.serving?"on":""}" data-q="${food.serving}">1 serving · ${food.serving} g</button>`:"";
+    const chips=servingChip+steps.map(s=>`<button class="chip ${addState.qty===s?"on":""}" data-q="${s}">${s}${piece?"":" g"}</button>`).join("");
+    const src=food.fromScan?`<div class="src-line">${ICONS.barcode(13)} ${food.source==="mine"?"Your numbers":"From Open Food Facts"} · <button class="pressable" data-act="fixScan">${food.source==="mine"?"Edit":"Numbers wrong?"}</button></div>`:"";
+    return `<button class="backlink pressable" data-act="back">${ICONS.chevL(14)} ${food.fromScan?"Scan another":"All foods"}</button>
       <div class="picked-name">${esc(food.name)}</div>
-      <div class="picked-sub num" id="pvSub">${piece?"Per piece":"Per 100 g"}: ${food.cal} kcal · ${food.p}g protein · ${food.fib}g fiber</div>
+      <div class="picked-sub num" id="pvSub" ${src?'style="margin-bottom:12px"':""}>${piece?"Per piece":"Per 100 g"}: ${food.cal} kcal · ${food.p}g protein · ${food.fib}g fiber</div>${src}
       <div class="stepper">
         <button class="round-btn pressable" data-step="-1" aria-label="Less">${ICONS.minus(20)}</button>
         <div class="qty-row"><input class="qty-input num" id="qtyIn" type="number" inputmode="decimal" value="${addState.qty}" aria-label="Amount"><span class="qty-unit">${piece?"pieces":"grams"}</span></div>
@@ -1377,26 +1723,33 @@ function openAdd(mealKey, startMode){
     sheet.querySelectorAll(".chip").forEach(ch=>ch.classList.toggle("on",parseFloat(ch.dataset.q)===addState.qty));
   }
   function mount(){
+    if(!live()) return;
+    stopCam();
+    if(addState.mode!=="say") stopMic();
     const body= addState.view==="search"? searchView() : portionView(addState.picked);
     sheet.className="sheet tall";
     sheet.innerHTML=shell(body);
     bind();
+    if(addState.view==="search" && addState.mode==="scan" && addState.scan.step==="camera") startCam();
   }
   function bind(){
     sheet.querySelector('[data-act="close"]')?.addEventListener("click",closeSheet);
     sheet.querySelectorAll("[data-mealpick]").forEach(b=>b.addEventListener("click",()=>{ cur=b.dataset.mealpick; lastMeal=cur;
       sheet.querySelectorAll("[data-mealpick]").forEach(x=>{ const on=x===b; x.classList.toggle("on",on); x.setAttribute("aria-checked",on); });
-      if(addState.view==="portion") refreshPreview(); else if(addState.mode==="photo" && addState.photo.step==="result") mount(); }));
+      if(addState.view==="portion") refreshPreview(); else if(addState.mode==="photo" && addState.photo.step==="result") mount();
+      else if(addState.mode==="say" && addState.say.step==="result"){ const b=document.getElementById("addParsedBtn"); if(b) b.innerHTML=`${ICONS.check(17)} ${parsedLabel()}`; } }));
     // segmented
     sheet.querySelectorAll("[data-mode]").forEach(b=>b.addEventListener("click",()=>{ addState.mode=b.dataset.mode; addState.view="search"; mount(); }));
     // search box + result picking — delegate on the list container so taps keep
     // working as the results redraw on every keystroke
     const qIn=document.getElementById("qIn");
-    if(qIn){ qIn.addEventListener("input",e=>{ addState.q=e.target.value; const rl=document.getElementById("resList"); if(rl) rl.innerHTML=recentsHtml(addState.q)+results(addState.q); }); }
+    if(qIn){ qIn.addEventListener("input",e=>{ addState.q=e.target.value; const rl=document.getElementById("resList"); if(rl) rl.innerHTML=topHtml(addState.q)+results(addState.q); }); }
     const resList=document.getElementById("resList");
     if(resList){ resList.addEventListener("click", e=>{
       const rb=e.target.closest("[data-recent]");
       if(rb){ addItem(cur, state.recents[+rb.dataset.recent]); closeSheet(); return; }
+      const mb=e.target.closest("[data-meallog]");
+      if(mb){ const m=state.meals.find(x=>x.id===mb.dataset.meallog); if(m){ logMeal(cur, m); closeSheet(); } return; }
       const b=e.target.closest("[data-pick]"); if(!b) return;
       const f=FOODS[+b.dataset.pick]; addState.picked=f; addState.qty=f.per==="piece"?1:100; addState.view="portion"; mount();
     }); }
@@ -1417,6 +1770,7 @@ function openAdd(mealKey, startMode){
         const r=await fetch("/api/analyze",{ method:"POST", credentials:"same-origin", headers:{"Content-Type":"application/json"},
           body:JSON.stringify({ image:dataUrl.split(",")[1], mediaType:"image/jpeg", hint:(addState.photo.hint||"").trim() }) });
         const j=await r.json().catch(()=>({}));
+        if(!live()) return;
         if(!r.ok){ addState.photo={...addState.photo, step:"error", error:j.message||"Analysis failed — please try again."}; mount(); return; }
         if(j.estimate && j.estimate.is_food===false){ addState.photo={...addState.photo, step:"error", error:"That doesn't look like food. Try a clearer photo of the plate."}; mount(); return; }
         addState.photo={...addState.photo, step:"result", est:j.estimate, left:j.remainingToday}; mount();
@@ -1432,8 +1786,51 @@ function openAdd(mealKey, startMode){
       addItem(cur,{name, qtyLabel:portion, calories:g("calories"), protein:g("protein"), carbs:g("carbs"), fats:g("fats"), fiber:g("fiber")});
       closeSheet();
     });
+    // describe (type or say)
+    const sayIn=document.getElementById("sayIn");
+    if(sayIn){ sayIn.addEventListener("input",e=>{ addState.say.text=e.target.value; });
+      sayIn.addEventListener("keydown",e=>{ if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); runParse(); } }); }
+    sheet.querySelector('[data-act="mic"]')?.addEventListener("click",toggleMic);
+    sheet.querySelectorAll("[data-lang]").forEach(b=>b.addEventListener("click",()=>{ store.set("speechLang",b.dataset.lang); if(listening) stopMic(); mount(); }));
+    sheet.querySelectorAll("[data-ex]").forEach(b=>b.addEventListener("click",()=>{ addState.say.text=b.dataset.ex; addState.say.error=""; const ta=document.getElementById("sayIn"); if(ta){ ta.value=b.dataset.ex; ta.focus(); } }));
+    sheet.querySelector('[data-act="parse"]')?.addEventListener("click",runParse);
+    sheet.querySelector('[data-act="sayAgain"]')?.addEventListener("click",()=>{ addState.say={...addState.say, step:"input", rows:[], open:-1, error:"", save:false}; mount(); });
+    const piList=document.getElementById("piList");
+    if(piList){ bindEditor(piList, addState.say, ()=>{
+      const t=document.getElementById("piTotal"); if(t) t.innerHTML=totalHtml(addState.say.rows);
+      const b=document.getElementById("addParsedBtn"); if(b){ b.innerHTML=`${ICONS.check(17)} ${parsedLabel()}`; b.classList.toggle("dim",!addState.say.rows.length); } }); }
+    sheet.querySelector('[data-act="saveToggle"]')?.addEventListener("click",()=>{ addState.say.save=!addState.say.save; mount(); });
+    document.getElementById("saveName")?.addEventListener("input",e=>{ addState.say.saveName=e.target.value; });
+    sheet.querySelector('[data-act="addParsed"]')?.addEventListener("click",()=>{
+      const s=addState.say; if(!s.rows.length) return;
+      const items=s.rows.map(rowSnap);
+      if(s.save){ const m=upsertMeal({name:s.saveName, items}); logMeal(cur, m); toast(`Saved “${m.name}” and added to ${MEAL_BY[cur].label}`); }
+      else { items.forEach(rememberRecent); addItems(cur, items, `${items.length} ${items.length===1?"item":"items"} added to ${MEAL_BY[cur].label}`); }
+      closeSheet();
+    });
+    // barcode
+    const codeIn=document.getElementById("codeIn");
+    const doLookup=()=>{ const code=(codeIn.value||"").replace(/\D/g,""); if(code.length<8||code.length>14){ addState.scan.error="A barcode number has 8 to 14 digits."; addState.scan.code=codeIn.value; mount(); return; } stopCam(); lookupCode(code); };
+    if(codeIn){ codeIn.addEventListener("keydown",e=>{ if(e.key==="Enter"){ e.preventDefault(); doLookup(); } }); }
+    sheet.querySelector('[data-act="lookup"]')?.addEventListener("click",doLookup);
+    sheet.querySelector('[data-act="scanAgain"]')?.addEventListener("click",()=>{ addState.scan={step:"camera", code:"", error:"", camMsg:"", manual:null}; mount(); });
+    sheet.querySelector('[data-act="fixScan"]')?.addEventListener("click",()=>{
+      const f=addState.picked; addState.scan={step:"manual", code:f.code, error:"", camMsg:"",
+        manual:{name:f.name, per:{cal:f.cal,p:f.p,c:f.c,f:f.f,fib:f.fib}, serving:f.serving||"", why:"edit"}};
+      addState.view="search"; addState.mode="scan"; addState.picked=null; mount(); });
+    sheet.querySelector('[data-act="saveManual"]')?.addEventListener("click",()=>{
+      const sc=addState.scan, v=id=>document.getElementById(id).value;
+      const name=(v("mf_name")||"").trim(), num=k=>Math.max(0,parseFloat(v("mf_"+k))||0);
+      const keep=()=>{ sc.manual={...sc.manual, name, per:{cal:num("cal"),p:num("p"),c:num("c"),f:num("f"),fib:num("fib")}, serving:v("mf_serving")}; };
+      if(!name){ keep(); sc.error="Add the product name."; mount(); return; }
+      if(!(num("cal")>0)){ keep(); sc.error="Add the calories per 100 g from the pack."; mount(); return; }
+      const serving=parseFloat(v("mf_serving")); const food={name:name.slice(0,70), per:100, cal:Math.round(num("cal")), p:round(num("p")), c:round(num("c")), f:round(num("f")), fib:round(num("fib")), serving:serving>0&&serving<2000?round(serving):null};
+      saveMyBarcode(sc.code, food); toast("Saved for next time"); openScanned(food, sc.code, "mine");
+    });
     // portion
-    sheet.querySelector('[data-act="back"]')?.addEventListener("click",()=>{ addState.view="search"; addState.picked=null; mount(); });
+    sheet.querySelector('[data-act="back"]')?.addEventListener("click",()=>{
+      if(addState.picked&&addState.picked.fromScan){ addState.scan={step:"camera", code:"", error:"", camMsg:"", manual:null}; addState.mode="scan"; }
+      addState.view="search"; addState.picked=null; mount(); });
     const qtyIn=document.getElementById("qtyIn");
     if(qtyIn){ qtyIn.addEventListener("input",e=>{ addState.qty=Math.max(0,parseFloat(e.target.value)||0); refreshPreview(); }); }
     sheet.querySelectorAll("[data-step]").forEach(b=>b.addEventListener("click",()=>{
@@ -1573,6 +1970,9 @@ document.getElementById("app").addEventListener("click", e=>{
   else if(a==="edit"){ openEdit(el.dataset.meal, el.dataset.id); }
   else if(a==="fav"){ const it=findItem(el.dataset.meal, el.dataset.id); if(it) toggleFav(it); }
   else if(a==="favAdd"){ addItem(state.date===todayKey()?mealForNow():lastMeal, state.favorites[+el.dataset.i]); }
+  else if(a==="mealAdd"){ const m=state.meals.find(x=>x.id===el.dataset.id); if(m) logMeal(state.date===todayKey()?mealForNow():lastMeal, m); }
+  else if(a==="saveMealFrom"){ const mk=el.dataset.meal; openSaveMeal(state.day[mk].map(snapOf), `My ${MEAL_BY[mk].label.toLowerCase()}`); }
+  else if(a==="editMeal"){ openMealEdit(el.dataset.id); }
   else if(a==="copyPrev"){ copyDay(dayShift(state.date,-1)); }
   else if(a==="water"){ const k="water:"+state.date; const n=Math.max(0,Math.min(30,(+store.get(k)||0)+parseInt(el.dataset.d))); store.set(k,n); render(); }
   else if(a==="saveWeight"){
@@ -1612,6 +2012,7 @@ function startApp(){
   const mnt=store.get("maintenance"); if(mnt) state.maintenance=mnt;
   const f=store.get("favorites"); if(f) state.favorites=f;
   const rc=store.get("recents"); if(Array.isArray(rc)) state.recents=rc;
+  const ml=store.get("meals"); if(Array.isArray(ml)) state.meals=ml.filter(m=>m&&Array.isArray(m.items));
   const pr=store.get("profile"); if(pr) state.profile=pr;
   const wg=+store.get("waterGoal"); if(wg) state.waterGoal=wg;
   loadDay();
@@ -1676,6 +2077,8 @@ function showSignIn(err){
     <p class="lock-s">Calories and macros in seconds, built for Indian meals.</p>
     <div class="lock-feats">
       <span class="lock-feat">${ICONS.camera(15)} Photo estimates</span>
+      <span class="lock-feat">${ICONS.mic(15)} Say it in Hinglish</span>
+      <span class="lock-feat">${ICONS.barcode(15)} Barcode scan</span>
       <span class="lock-feat">${ICONS.search(15)} 200+ foods, dosa to dal</span>
       <span class="lock-feat">${ICONS.trends(15)} Trends and a daily score</span>
     </div>

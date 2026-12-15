@@ -71,7 +71,7 @@ export default async function handler(req, res) {
   const minute = await hit(sql, uk, 'analyze_min', PER_MINUTE, 60);
   if (!minute.ok) { res.setHeader('Retry-After', String(minute.retryAfter || 60)); return fail(res, 429, 'rate_limited', 'Too many photos in a row. Wait a minute and try again.'); }
   const day = await hit(sql, uk, 'analyze_day', PER_DAY, 86400);
-  if (!day.ok) return fail(res, 429, 'daily_limit', `You've used today's ${PER_DAY} photo scans. Search or add food manually, or try again tomorrow.`);
+  if (!day.ok) return fail(res, 429, 'daily_limit', `You've used today's ${PER_DAY} AI estimates (photos and typed meals). Search or add food manually, or try again tomorrow.`);
 
   const text = PROMPT + (hint ? `\n\n<user_note>${hint}</user_note>` : '');
 

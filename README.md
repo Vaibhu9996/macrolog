@@ -1,6 +1,6 @@
 # MacroLog
 
-A calorie and macro tracker made for Indian meals. Google sign-in, per-user cloud storage, ~200-item Indian + restaurant food database (South Indian breakfasts, chutneys, Harvest Salad Co, Maiz, high-protein dishes), AI photo estimates, the calorie-deficit bar with daily/weekly kg projections, weekly trends, an end-of-day review, and editable targets.
+A calorie and macro tracker made for Indian meals. Google sign-in, per-user cloud storage, ~200-item Indian + restaurant food database (South Indian breakfasts, chutneys, Harvest Salad Co, Maiz, high-protein dishes), AI photo estimates, meals typed or spoken in Hinglish, barcode scanning for packaged foods, saved meals, the calorie-deficit bar with daily/weekly kg projections, weekly trends, an end-of-day review, and editable targets.
 
 ## How it's built
 
@@ -12,6 +12,9 @@ manifest.webmanifest, icons/        → home-screen app icon and metadata
 vercel.json          → security headers (CSP etc.) and the /ads.txt route
 api/kv.js            → read/write the signed-in user's data (Postgres), with size and rate limits
 api/analyze.js       → photo → nutrition estimate (Claude vision), rate-limited per user
+api/parse.js         → typed/spoken meal ("2 roti, 1 katori dal") → editable items, shares the photo limits
+api/barcode.js       → barcode → nutrition from Open Food Facts (server-side, rate-limited)
+vendor/zxing.min.js  → barcode decoder for browsers without BarcodeDetector (ZXing 0.23.0, Apache-2.0, loaded only when scanning)
 api/account.js       → export (GET) or delete (DELETE) the signed-in user's data
 api/config.js        → public settings for the page (AdSense IDs)
 api/ads-txt.js       → serves /ads.txt from ADSENSE_CLIENT
@@ -56,8 +59,10 @@ Project → **Settings → Environment Variables**. Add:
 | `ANTHROPIC_API_KEY` | for photo estimates — from console.anthropic.com (see below) |
 | `ALLOWED_EMAILS` | *optional* — comma-separated list; if set, only these addresses can sign in |
 | `ANALYZE_MODEL` | *optional* — defaults to `claude-sonnet-5-5` |
-| `ANALYZE_PER_MINUTE` | *optional* — photo scans per user per minute, default `5` |
-| `ANALYZE_PER_DAY` | *optional* — photo scans per user per day, default `25` |
+| `PARSE_MODEL` | *optional* — model for typed meals, defaults to `ANALYZE_MODEL` |
+| `ANALYZE_PER_MINUTE` | *optional* — AI estimates (photos + typed meals together) per user per minute, default `5` |
+| `ANALYZE_PER_DAY` | *optional* — AI estimates (photos + typed meals together) per user per day, default `25` |
+| `BARCODE_PER_MINUTE` / `BARCODE_PER_DAY` | *optional* — barcode lookups per user, defaults `20` / `200` |
 | `ADSENSE_CLIENT` | *optional* — your AdSense publisher ID, e.g. `ca-pub-1234567890123456`. Turns on the banner and `/ads.txt` |
 | `ADSENSE_SLOT` | *optional* — the ad unit ID (digits only) for the banner, from AdSense → Ads → By ad unit |
 
@@ -72,6 +77,15 @@ Share the same URL with anyone you want to use it — they sign in with their ow
 
 ## Photo estimates
 In **Add → Photo**, take or choose a picture. It's sent to Claude's vision model, which returns a name, portion, calories and macros that pre-fill the form. Add a hint ("2 idlis with coconut chutney") to sharpen it, and **edit every value before saving**. A photo can't see hidden oil or exact portions, so treat it as a strong starting point, not a measurement. Each analysis costs a fraction of a rupee on your Anthropic account.
+
+## Type or say a meal
+In **Add → Describe**, type or say what you ate the way you'd say it: "2 roti, 1 katori dal, paneer sabzi". Claude splits it into items with Indian portions (katori, roti, bowl, glass, piece), and you can change the amount, name or macros of each before adding. Voice uses the browser's own speech recognition (Chrome, Edge, Safari); other browsers just type. Typed meals count toward the same per-user daily limit as photos.
+
+## Barcode scan
+In **Add → Scan**, point the phone camera at a packet. Chrome on Android uses its built-in barcode reader; other browsers load the bundled ZXing decoder. The number is looked up in Open Food Facts through `/api/barcode`, so the page itself only talks to its own domain. If a product is missing or has no nutrition, the person types it once from the pack and it's saved to their account for next time. The camera needs `camera=(self)` in `Permissions-Policy` (set in `vercel.json`).
+
+## Saved meals
+Save a group of foods (your usual lunch, a home recipe) from **Describe** or with **Save as a meal** under any meal on Today. Saved meals show in Quick add and at the top of Search, log in one tap, and can be edited or deleted under **Profile → Saved meals**.
 
 ## Ads (Google AdSense)
 1. Sign up at adsense.google.com with your Google account and add your site's domain.
