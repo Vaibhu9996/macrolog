@@ -19,6 +19,9 @@ api/account.js       → export (GET) or delete (DELETE) the signed-in user's da
 api/config.js        → public settings for the page (AdSense IDs)
 api/ads-txt.js       → serves /ads.txt from ADSENSE_CLIENT
 lib/db.js, lib/http.js, lib/ratelimit.js → shared database, error and rate-limit helpers
+lib/track.js         → records sign-ups, active days and AI/barcode usage for the stats page
+api/admin/stats.js   → owner-only numbers for /stats (404 for everyone else)
+stats/               → the /stats page (no data in it; it asks api/admin/stats)
 api/auth/login.js    → start Google sign-in
 api/auth/callback.js → finish Google sign-in, set session cookie
 api/auth/logout.js   → sign out
@@ -95,6 +98,19 @@ Save a group of foods (your usual lunch, a home recipe) from **Describe** or wit
 5. Fill in the `[your name]` and `[contact email]` placeholders in `privacy.html` and `terms.html`.
 
 Until both IDs are set, no ad code loads at all.
+
+## Stats: who signed up and how they use it
+Open **Profile → Stats: sign-ups and usage** (only shown to you), or go to `/stats` while signed in with your owner account. It shows:
+- **Sign-ups:** total, today, this week, per day, and a searchable list with each person's name, email, joined date and last activity (download as CSV).
+- **Active people:** today, last 7 days, last 30 days, and per day.
+- **AI and barcode use:** photo scans and typed/spoken meals per day (each is one Claude call, so this tracks your Anthropic cost), and barcode lookups.
+- **Foods logged** per day and in total.
+
+Only the account whose email equals **`OWNER_EMAIL`** can open it; the server answers everyone else with "not found". If `OWNER_EMAIL` isn't set, nobody can.
+
+The data lives in two tables that create themselves: `users` (one row per person: Google ID, email, name, picture, first and last seen, sign-in count) and `usage_daily` (per person per day: `active`, `ai`, `photo`, `barcode`). People who used the app before this existed are filled in from their saved data the first time you open the page; their email appears once they next open the app. App opens and scan counts start from the day this was deployed. Deleting an account removes the person from both tables.
+
+To run the tests against a local Postgres: `npm install --no-save pg` then `PG_TEST_URL=postgres://postgres@localhost:5432/postgres node --test test/*.test.mjs`.
 
 ## Your data & access
 - Stored in Postgres (Neon), one row per key per user. Browse it via **Storage → Open in Neon**.

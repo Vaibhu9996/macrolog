@@ -1228,6 +1228,7 @@ function renderSettings(){
   const account = u ? `<div class="card">
       <div class="sec-label">Account</div>
       <div class="menu-list">
+        ${u.isOwner?`<a class="menu-item pressable" href="/stats/"><span class="mi">${ICONS.trends(16)}</span>Stats: sign-ups and usage<span class="chev">${ICONS.chevR(16)}</span></a>`:""}
         <button class="menu-item pressable" data-act="tour"><span class="mi">${ICONS.spark(16)}</span>Replay the app tour<span class="chev">${ICONS.chevR(16)}</span></button>
         <a class="menu-item pressable" href="/api/account" download><span class="mi">${ICONS.download(16)}</span>Export my data<span class="chev">${ICONS.chevR(16)}</span></a>
         <button class="menu-item pressable" data-act="logout"><span class="mi">${ICONS.logout(16)}</span>Sign out<span class="chev">${ICONS.chevR(16)}</span></button>

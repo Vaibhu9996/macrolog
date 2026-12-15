@@ -4,6 +4,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { getSession, userKey } from '../lib/session.js';
 import { db } from '../lib/db.js';
 import { hit } from '../lib/ratelimit.js';
+import { countUsage } from '../lib/track.js';
 import { readJson, fail, logError, sameOrigin } from '../lib/http.js';
 
 // Model is configurable from Vercel env. Sonnet 5.5 is the current Sonnet, same price as Sonnet 5.
@@ -72,6 +73,7 @@ export default async function handler(req, res) {
   if (!minute.ok) { res.setHeader('Retry-After', String(minute.retryAfter || 60)); return fail(res, 429, 'rate_limited', 'Too many photos in a row. Wait a minute and try again.'); }
   const day = await hit(sql, uk, 'analyze_day', PER_DAY, 86400);
   if (!day.ok) return fail(res, 429, 'daily_limit', `You've used today's ${PER_DAY} AI estimates (photos and typed meals). Search or add food manually, or try again tomorrow.`);
+  await countUsage(sql, uk, 'photo');
 
   const text = PROMPT + (hint ? `\n\n<user_note>${hint}</user_note>` : '');
 

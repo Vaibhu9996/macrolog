@@ -3,6 +3,7 @@ import { getSession, userKey } from '../lib/session.js';
 import { db } from '../lib/db.js';
 import { hit } from '../lib/ratelimit.js';
 import { readJson, fail, logError, sameOrigin } from '../lib/http.js';
+import { touchUser, isOwner } from '../lib/track.js';
 
 const KEY_RE = /^[a-z][a-z0-9_:.-]{0,63}$/i;
 const MAX_VALUE_BYTES = 64 * 1024;   // one day's log is ~2-10 KB
@@ -38,8 +39,11 @@ export default async function handler(req, res) {
 
   const USER = userKey(session);
   const user = { email: session.email, name: session.name, picture: session.picture };
+  if (isOwner(session)) user.isOwner = true; // shows the Stats link on Profile; /api/admin/stats checks again
 
   try {
+    if (req.method === 'GET' || req.method === 'POST') await touchUser(sql, session, USER);
+
     if (req.method === 'GET') {
       let rows = await sql`SELECT k, v FROM app_state WHERE user_key = ${USER}`;
       if (rows.length === 0 && (await migrateLegacyIfOwner(sql, session, USER))) {
