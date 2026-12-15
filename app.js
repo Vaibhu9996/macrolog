@@ -464,15 +464,14 @@ function calorieStatus(t){
 }
 
 /* ───────────────── brand mark ───────────────── */
-// A plate split into three macro arcs: protein (lime), carbs (sky), fats (turmeric).
+// The plate ring with a bite taken out: the day's ring, and the food you logged.
 function logoSVG(s=30){
-  const C=106.8, g=11, p=36, c=21, f=C-3*g-p-c;
-  const arc=(col,len,off)=>`<circle cx="32" cy="32" r="17" stroke="${col}" stroke-dasharray="${len} ${C}" stroke-dashoffset="${-off}"/>`;
+  const id="lgm"+s;
   return `<svg class="logo" width="${s}" height="${s}" viewBox="0 0 64 64" aria-hidden="true">
-    <rect x=".75" y=".75" width="62.5" height="62.5" rx="17.5" fill="#0C100E" stroke="#2A322D" stroke-width="1.5"/>
-    <g fill="none" stroke-width="7" stroke-linecap="round" transform="rotate(-90 32 32)">
-      ${arc("#C4F042",p,0)}${arc("#46B1FF",c,p+g)}${arc("#FFAF38",f,p+g+c+g)}
-    </g></svg>`;
+    <rect x=".75" y=".75" width="62.5" height="62.5" rx="15" fill="#0C100E" stroke="#2A322D" stroke-width="1.5"/>
+    <mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><rect width="64" height="64" fill="#fff"/>
+      <circle cx="48.5" cy="15.5" r="8.5" fill="#000"/><circle cx="53" cy="28" r="7" fill="#000"/></mask>
+    <circle cx="31" cy="33" r="16" fill="none" stroke="#C4F042" stroke-width="11" mask="url(#${id})"/></svg>`;
 }
 // Small progress ring used by tiles, the week strip and trends.
 function ringMini(size, sw, ratio, color, track="var(--track)"){
