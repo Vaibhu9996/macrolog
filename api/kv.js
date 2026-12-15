@@ -1,26 +1,14 @@
-import { neon } from '@neondatabase/serverless';
+// Per-user key/value storage for the app's data (days, targets, favourites, profile...).
 import { getSession, userKey } from '../lib/session.js';
+import { db } from '../lib/db.js';
+import { hit } from '../lib/ratelimit.js';
+import { readJson, fail, logError, sameOrigin } from '../lib/http.js';
 
-// Vercel's Neon integration injects DATABASE_URL automatically.
-const CONN =
-  process.env.DATABASE_URL ||
-  process.env.POSTGRES_URL ||
-  process.env.DATABASE_URL_UNPOOLED ||
-  process.env.POSTGRES_URL_NON_POOLING;
-
-let ready = false;
-async function ensureSchema(sql) {
-  if (ready) return;
-  await sql`
-    CREATE TABLE IF NOT EXISTS app_state (
-      user_key   text        NOT NULL,
-      k          text        NOT NULL,
-      v          jsonb       NOT NULL,
-      updated_at timestamptz NOT NULL DEFAULT now(),
-      PRIMARY KEY (user_key, k)
-    )`;
-  ready = true;
-}
+const KEY_RE = /^[a-z][a-z0-9_:.-]{0,63}$/i;
+const MAX_VALUE_BYTES = 64 * 1024;   // one day's log is ~2-10 KB
+const MAX_ENTRIES_PER_WRITE = 50;
+const MAX_KEYS_PER_USER = 5000;      // ~13 years of daily logs
+const WRITES_PER_MINUTE = 120;
 
 // One-time: when the app owner first signs in with Google, carry over the data that was
 // saved under the old single-user ('me') setup so nothing is lost.
@@ -39,21 +27,19 @@ async function migrateLegacyIfOwner(sql, session, USER) {
 }
 
 export default async function handler(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
   const session = getSession(req);
-  if (!session) { res.status(401).json({ error: 'unauthorized' }); return; }
+  if (!session) return fail(res, 401, 'unauthorized');
+  if (req.method !== 'GET' && !sameOrigin(req)) return fail(res, 403, 'forbidden');
 
-  if (!CONN) {
-    res.status(500).json({ error: 'no_database', message: 'No database connection string found. Add a Postgres database in the Vercel Storage tab, then redeploy.' });
-    return;
-  }
+  let sql;
+  try { sql = await db(); } catch (e) { logError('kv/db', e); return fail(res, 503, 'db_unavailable', 'Your data could not be loaded. Try again shortly.'); }
+  if (!sql) return fail(res, 500, 'no_database', 'The database is not set up yet.');
 
-  const sql = neon(CONN);
   const USER = userKey(session);
   const user = { email: session.email, name: session.name, picture: session.picture };
 
   try {
-    await ensureSchema(sql);
-
     if (req.method === 'GET') {
       let rows = await sql`SELECT k, v FROM app_state WHERE user_key = ${USER}`;
       if (rows.length === 0 && (await migrateLegacyIfOwner(sql, session, USER))) {
@@ -61,36 +47,52 @@ export default async function handler(req, res) {
       }
       const data = {};
       for (const row of rows) data[row.k] = row.v;
-      res.status(200).json({ data, user });
-      return;
+      return res.status(200).json({ data, user });
     }
 
     if (req.method === 'POST') {
-      let body = req.body;
-      if (typeof body === 'string') { try { body = JSON.parse(body); } catch { body = {}; } }
-      body = body || {};
-      const entries = body.entries || (body.key !== undefined ? { [body.key]: body.value } : null);
-      if (!entries) { res.status(400).json({ error: 'bad_request' }); return; }
-      for (const [k, v] of Object.entries(entries)) {
-        await sql`
-          INSERT INTO app_state (user_key, k, v)
-          VALUES (${USER}, ${k}, ${JSON.stringify(v)}::jsonb)
-          ON CONFLICT (user_key, k)
-          DO UPDATE SET v = EXCLUDED.v, updated_at = now()`;
+      const body = readJson(req);
+      const entries = body.entries && typeof body.entries === 'object' && !Array.isArray(body.entries)
+        ? body.entries
+        : (typeof body.key === 'string' ? { [body.key]: body.value } : null);
+      if (!entries) return fail(res, 400, 'bad_request');
+      const list = Object.entries(entries);
+      if (!list.length || list.length > MAX_ENTRIES_PER_WRITE) return fail(res, 400, 'bad_request');
+      for (const [k, v] of list) {
+        if (!KEY_RE.test(k)) return fail(res, 400, 'bad_key');
+        if (v === undefined) return fail(res, 400, 'bad_value');
+        if (Buffer.byteLength(JSON.stringify(v)) > MAX_VALUE_BYTES) return fail(res, 413, 'too_large');
       }
-      res.status(200).json({ ok: true });
-      return;
+      const rl = await hit(sql, USER, 'kv_write', WRITES_PER_MINUTE, 60);
+      if (!rl.ok) return fail(res, 429, 'rate_limited', 'Saving too fast. Try again in a moment.');
+
+      const [{ n }] = await sql`SELECT count(*)::int AS n FROM app_state WHERE user_key = ${USER}`;
+      if (n + list.length > MAX_KEYS_PER_USER) {
+        const existing = await sql`SELECT k FROM app_state WHERE user_key = ${USER} AND k = ANY(${list.map(([k]) => k)})`;
+        if (n + list.length - existing.length > MAX_KEYS_PER_USER) return fail(res, 413, 'storage_full');
+      }
+
+      const keys = list.map(([k]) => k);
+      const vals = list.map(([, v]) => JSON.stringify(v));
+      await sql`
+        INSERT INTO app_state (user_key, k, v)
+        SELECT ${USER}, k, v::jsonb FROM unnest(${keys}::text[], ${vals}::text[]) AS t(k, v)
+        ON CONFLICT (user_key, k)
+        DO UPDATE SET v = EXCLUDED.v, updated_at = now()`;
+      return res.status(200).json({ ok: true });
     }
 
     if (req.method === 'DELETE') {
-      const k = (req.query && req.query.key) || (req.body && req.body.key);
-      if (k) await sql`DELETE FROM app_state WHERE user_key = ${USER} AND k = ${k}`;
-      res.status(200).json({ ok: true });
-      return;
+      const body = readJson(req);
+      const k = (req.query && req.query.key) || body.key;
+      if (typeof k !== 'string' || !KEY_RE.test(k)) return fail(res, 400, 'bad_key');
+      await sql`DELETE FROM app_state WHERE user_key = ${USER} AND k = ${k}`;
+      return res.status(200).json({ ok: true });
     }
 
-    res.status(405).json({ error: 'method_not_allowed' });
+    return fail(res, 405, 'method_not_allowed');
   } catch (e) {
-    res.status(500).json({ error: 'server_error', message: String((e && e.message) || e) });
+    logError('kv', e);
+    return fail(res, 500, 'server_error', 'Something went wrong saving your data.');
   }
 }

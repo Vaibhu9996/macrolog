@@ -1,13 +1,21 @@
 # MacroLog
 
-A vegetarian / eggetarian macro & calorie tracker you can share with friends. Google sign-in, per-user cloud storage, ~200-item Indian + restaurant food database (South Indian breakfasts, chutneys, Harvest Salad Co, Maiz, high-protein dishes), AI photo estimates, the calorie-deficit bar with daily/weekly kg projections, weekly trends, an end-of-day review, and editable targets.
+A calorie and macro tracker made for Indian meals. Google sign-in, per-user cloud storage, ~200-item Indian + restaurant food database (South Indian breakfasts, chutneys, Harvest Salad Co, Maiz, high-protein dishes), AI photo estimates, the calorie-deficit bar with daily/weekly kg projections, weekly trends, an end-of-day review, and editable targets.
 
 ## How it's built
 
 ```
-index.html          → the whole app (static page, no build step)
-api/kv.js            → read/write the signed-in user's data (Postgres)
-api/analyze.js       → photo → nutrition estimate (Claude vision)
+index.html           → page shell (no build step)
+app.js / app.css     → the app itself
+privacy.html, terms.html, legal.css → policy pages
+manifest.webmanifest, icons/        → home-screen app icon and metadata
+vercel.json          → security headers (CSP etc.) and the /ads.txt route
+api/kv.js            → read/write the signed-in user's data (Postgres), with size and rate limits
+api/analyze.js       → photo → nutrition estimate (Claude vision), rate-limited per user
+api/account.js       → export (GET) or delete (DELETE) the signed-in user's data
+api/config.js        → public settings for the page (AdSense IDs)
+api/ads-txt.js       → serves /ads.txt from ADSENSE_CLIENT
+lib/db.js, lib/http.js, lib/ratelimit.js → shared database, error and rate-limit helpers
 api/auth/login.js    → start Google sign-in
 api/auth/callback.js → finish Google sign-in, set session cookie
 api/auth/logout.js   → sign out
@@ -47,7 +55,11 @@ Project → **Settings → Environment Variables**. Add:
 | `OWNER_EMAIL` | **your** Google email — carries your existing data over on first sign-in |
 | `ANTHROPIC_API_KEY` | for photo estimates — from console.anthropic.com (see below) |
 | `ALLOWED_EMAILS` | *optional* — comma-separated list; if set, only these addresses can sign in |
-| `ANALYZE_MODEL` | *optional* — defaults to `claude-sonnet-5` |
+| `ANALYZE_MODEL` | *optional* — defaults to `claude-sonnet-5-5` |
+| `ANALYZE_PER_MINUTE` | *optional* — photo scans per user per minute, default `5` |
+| `ANALYZE_PER_DAY` | *optional* — photo scans per user per day, default `25` |
+| `ADSENSE_CLIENT` | *optional* — your AdSense publisher ID, e.g. `ca-pub-1234567890123456`. Turns on the banner and `/ads.txt` |
+| `ADSENSE_SLOT` | *optional* — the ad unit ID (digits only) for the banner, from AdSense → Ads → By ad unit |
 
 Then **Deployments → latest → ⋯ → Redeploy** so the variables take effect. (The old `APP_PASSCODE` is no longer used and can be deleted.)
 
@@ -61,11 +73,20 @@ Share the same URL with anyone you want to use it — they sign in with their ow
 ## Photo estimates
 In **Add → Photo**, take or choose a picture. It's sent to Claude's vision model, which returns a name, portion, calories and macros that pre-fill the form. Add a hint ("2 idlis with coconut chutney") to sharpen it, and **edit every value before saving**. A photo can't see hidden oil or exact portions, so treat it as a strong starting point, not a measurement. Each analysis costs a fraction of a rupee on your Anthropic account.
 
+## Ads (Google AdSense)
+1. Sign up at adsense.google.com with your Google account and add your site's domain.
+2. Create a **Display ad** unit (horizontal), copy its **data-ad-slot** number.
+3. Set `ADSENSE_CLIENT` and `ADSENSE_SLOT` in Vercel and redeploy. `/ads.txt` is generated from `ADSENSE_CLIENT`.
+4. In AdSense → **Privacy & messaging**, turn on the consent message for EEA/UK visitors.
+5. Fill in the `[your name]` and `[contact email]` placeholders in `privacy.html` and `terms.html`.
+
+Until both IDs are set, no ad code loads at all.
+
 ## Your data & access
 - Stored in Postgres (Neon), one row per key per user. Browse it via **Storage → Open in Neon**.
 - Signing in with **`OWNER_EMAIL`** for the first time copies everything logged under the old passcode version into your account. Set it *before* your first sign-in.
 - **`ALLOWED_EMAILS`** empty → anyone with a Google account can use the app. Set it to lock it down.
-- Sessions last 30 days; **Sign out** is on the Targets tab.
+- Sessions last 30 days; **Sign out**, **Export my data** and **Delete my account** are on the Targets tab.
 - Works best online. If the server can't be reached the app shows the last copy saved on that device.
 
 ## Common snags
