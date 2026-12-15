@@ -3,9 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "MacroLog — a vegetarian macro & calorie tracker (static frontend + Vercel serverless function + Neon Postgres).",
+  "description": "MacroLog \u2014 a vegetarian macro & calorie tracker (static frontend + Vercel serverless function + Neon Postgres).",
   "dependencies": {
     "@anthropic-ai/sdk": "^1.21.0",
     "@neondatabase/serverless": "^1.1.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
   }
 }

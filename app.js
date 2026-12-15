@@ -1396,6 +1396,11 @@ function resizeImage(file, max=1024, q=0.82){
 
 /* Add-food sheet */
 const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const IS_IOS=/iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1);
+const IS_HOME_APP=window.matchMedia?.("(display-mode: standalone)").matches || navigator.standalone===true;
+/* iPhone home screen apps can't use the browser's speech service, so we don't offer the mic there.
+   The keyboard's own dictation works everywhere and handles Hinglish. */
+const VOICE = !!SpeechRec && !(IS_IOS && IS_HOME_APP);
 const SAY_EXAMPLES=["2 roti, 1 katori dal, paneer sabzi","1 plate rajma chawal","chai with 2 Marie biscuits","3 idli, sambar, coconut chutney"];
 const BC_FORMATS=["ean_13","ean_8","upc_a","upc_e"];
 let detectorP=null;
@@ -1450,17 +1455,43 @@ function openAdd(mealKey, startMode){
   // microphone
   let rec=null, listening=false;
   function stopMic(){ if(rec){ try{ rec.stop(); }catch(e){} } }
+  const IOS=IS_IOS, HOME_APP=IS_HOME_APP;
+  const KEYBOARD_TIP = IOS ? "tap the box and use the mic on your keyboard" : "tap the box and use the mic on your keyboard (Gboard handles Hinglish well)";
+  const MIC_ERRORS={
+    "not-allowed": ()=>`MacroLog can't use your microphone. Allow it in your browser settings, or ${KEYBOARD_TIP}.`,
+    "service-not-allowed": ()=> (IOS && HOME_APP)
+      ? `Voice doesn't work in the home screen app on iPhone. Open MacroLog in Safari, or ${KEYBOARD_TIP}.`
+      : IOS ? `Voice needs Siri & Dictation turned on (Settings, then Siri). Or ${KEYBOARD_TIP}.`
+      : `Your browser blocked voice input. Try Chrome, or ${KEYBOARD_TIP}.`,
+    "audio-capture": ()=>`No microphone found. Check that no other app is using it, or ${KEYBOARD_TIP}.`,
+    "network": ()=>`Voice needs an internet connection. You can type instead.`,
+    "language-not-supported": ()=>`This browser can't listen in that language. Switch to the other one, or ${KEYBOARD_TIP}.`,
+    "no-speech": ()=>`Didn't hear anything. Tap the mic and speak right away, or ${KEYBOARD_TIP}.`,
+    "silent": ()=>`Didn't catch any words. Tap the mic and try again, or ${KEYBOARD_TIP}.`,
+  };
   function toggleMic(){
     if(listening){ stopMic(); return; }
     const s=addState.say, before=(s.text||"").trim();
-    rec=new SpeechRec(); rec.lang=store.get("speechLang")||"en-IN"; rec.interimResults=true; rec.continuous=false; rec.maxAlternatives=1;
-    rec.onresult=e=>{ let t=""; for(let i=0;i<e.results.length;i++) t+=e.results[i][0].transcript;
-      s.text=((before?before+", ":"")+t.trim()).slice(0,300); const ta=document.getElementById("sayIn"); if(ta) ta.value=s.text; };
-    rec.onerror=e=>{ s.error = e.error==="not-allowed"||e.error==="service-not-allowed" ? "Microphone access is off. Allow it in your browser settings, or type instead."
-      : e.error==="no-speech" ? "Didn't catch that. Tap the mic and try again."
-      : e.error==="network" ? "Voice needs an internet connection. You can type instead." : ""; };
-    rec.onend=()=>{ listening=false; rec=null; if(live() && addState.mode==="say" && addState.say.step==="input") mount(); };
-    try{ rec.start(); listening=true; s.error=""; mount(); }catch(e){ listening=false; rec=null; }
+    let heard="", failed="", watchdog=null;
+    const r=new SpeechRec(); rec=r;
+    r.lang=store.get("speechLang")||"en-IN"; r.interimResults=true; r.continuous=false; r.maxAlternatives=1;
+    const done=()=>{ clearTimeout(watchdog); if(rec===r){ rec=null; listening=false; } };
+    r.onresult=e=>{ let t=""; for(let i=0;i<e.results.length;i++) t+=e.results[i][0].transcript;
+      heard=t.trim(); s.text=((before?before+", ":"")+heard).slice(0,300);
+      const ta=document.getElementById("sayIn"); if(ta) ta.value=s.text;
+      clearTimeout(watchdog); watchdog=setTimeout(()=>{ try{ r.stop(); }catch(_){} }, 2500); };
+    r.onerror=e=>{ if(e.error==="aborted") return; failed=e.error; };
+    r.onend=()=>{ done();
+      if(!live()) return;
+      if(failed) s.error=(MIC_ERRORS[failed]||(()=>`Voice input stopped (${failed}). You can ${KEYBOARD_TIP}.`))();
+      else if(!heard) s.error=MIC_ERRORS.silent();
+      else { s.error=""; s.heard=true; }
+      if(addState.mode==="say" && s.step==="input") mount(); };
+    try{ r.start(); }catch(e){ done(); s.error=MIC_ERRORS["service-not-allowed"](); mount(); return; }
+    listening=true; s.error=""; s.heard=false;
+    // Some browsers never fire onend when nothing is heard; stop after 8 seconds of silence.
+    watchdog=setTimeout(()=>{ try{ r.stop(); }catch(_){} setTimeout(()=>{ if(rec===r){ try{ r.abort(); }catch(_){} done(); if(!heard && live()){ s.error=MIC_ERRORS.silent(); mount(); } } },1500); }, 8000);
+    mount();
   }
   // camera
   let camStream=null, scanTimer=null;
@@ -1515,7 +1546,9 @@ function openAdd(mealKey, startMode){
       const r=await fetch("/api/parse",{method:"POST", credentials:"same-origin", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text})});
       const j=await r.json().catch(()=>({}));
       if(!live()) return;
-      if(!r.ok || !Array.isArray(j.items)){ s.step="input"; s.error=j.message||"Couldn't work that out. Try again."; mount(); return; }
+      if(!r.ok || !Array.isArray(j.items)){ s.step="input";
+        s.error=j.message || (r.status===504 ? "That took too long. Try again, or split it into two shorter meals." : `Couldn't work that out (error ${r.status}). Try again.`);
+        mount(); return; }
       s.rows=j.items.map(toRow); s.open=-1; s.left=j.remainingToday; s.step="result";
       s.saveName=suggestMealName(`My ${MEAL_BY[cur].label.toLowerCase()}`); mount();
     }catch(e){ if(!live()) return; s.step="input"; s.error="You seem to be offline. Try again when you're connected."; mount(); }
@@ -1639,11 +1672,11 @@ function openAdd(mealKey, startMode){
     const lang=store.get("speechLang")||"en-IN";
     return `<div class="say-box ${listening?"live":""}">
         <textarea id="sayIn" rows="3" maxlength="300" placeholder="2 roti, 1 katori dal, paneer sabzi" aria-label="What did you eat?">${esc(s.text)}</textarea>
-        ${SpeechRec?`<button class="say-mic pressable" data-act="mic" aria-label="${listening?"Stop listening":"Say your meal"}" aria-pressed="${listening}">${ICONS.mic(22)}</button>`:""}
+        ${VOICE?`<button class="say-mic pressable" data-act="mic" aria-label="${listening?"Stop listening":"Say your meal"}" aria-pressed="${listening}">${ICONS.mic(22)}</button>`:""}
       </div>
-      <div class="say-meta">${SpeechRec?`<span>${listening?"Listening… tap the mic when you're done":"Type it, or tap the mic and say it"}</span>
+      <div class="say-meta">${VOICE?`<span>${listening?"Listening… say your meal now":s.heard?"Got it. Fix any words, then tap Work it out":"Type it, or tap the mic and say it"}</span>
         <div class="say-langs" role="group" aria-label="Speaking language"><button class="${lang==="en-IN"?"on":""}" data-lang="en-IN">English</button><button class="${lang==="hi-IN"?"on":""}" data-lang="hi-IN" lang="hi">हिंदी</button></div>`
-        :`<span>Type it the way you'd say it. Hinglish is fine.</span>`}</div>
+        :`<span>${IS_IOS?"Tap the box, then the mic on your iPhone keyboard to speak. Hinglish is fine.":"Type it, or use the mic on your keyboard. Hinglish is fine."}</span>`}</div>
       ${s.error?`<div class="photo-err" role="alert">${esc(s.error)}</div>`:""}
       <div class="recent-head">Try</div>
       <div class="chips">${SAY_EXAMPLES.map(x=>`<button class="chip pressable" data-ex="${esc(x)}">${esc(x)}</button>`).join("")}</div>
