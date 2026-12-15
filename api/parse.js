@@ -48,6 +48,66 @@ const SCHEMA = {
 
 let client = null;
 
+/** Pull the JSON object out of the model's text, even if it is wrapped in a code fence or prose. */
+export function extractJson(raw) {
+  if (typeof raw !== 'string') return null;
+  const t = raw.trim();
+  try { return JSON.parse(t); } catch { /* fall through */ }
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a < 0 || b <= a) return null;
+  try { return JSON.parse(t.slice(a, b + 1)); } catch { return null; }
+}
+
+const textOf = (msg) => (msg.content || []).filter((b) => b && b.type === 'text').map((b) => b.text).join('');
+
+/**
+ * Ask Claude for the items. First try: structured output with server-side fallback and no extended
+ * thinking (fast). If the API rejects that request shape (400), retry once with a plain request that
+ * only asks for JSON, so one unsupported option can never take the whole feature down.
+ */
+export async function estimate(api, text) {
+  const content = `${PROMPT}\n\n<user_meal>${text}</user_meal>`;
+  const fast = {
+    model: MODEL,
+    max_tokens: 2000,
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },
+    messages: [{ role: 'user', content }],
+  };
+  // Sonnet 5.5 turns extended thinking off with between_tools; other models keep their default.
+  if (/^claude-sonnet-5-5/.test(MODEL)) fast.thinking = { type: 'between_tools' };
+  let msg;
+  try {
+    msg = await api.beta.messages.create(fast);
+  } catch (e) {
+    if (!(e instanceof Anthropic.BadRequestError)) throw e;
+    logError('parse/fast-400', e);
+    msg = await api.messages.create({
+      model: MODEL,
+      max_tokens: 2000,
+      messages: [{ role: 'user', content: `${content}\n\nReply with only a JSON object of the form {"items":[{"name":"","qty":1,"unit":"","calories":0,"protein":0,"carbs":0,"fats":0,"fiber":0}]} and nothing else.` }],
+    });
+  }
+  if (msg.stop_reason === 'refusal') return { refused: true };
+  return { data: extractJson(textOf(msg)) };
+}
+
+/** Clamp and round what the model returned into safe food items. */
+export function cleanItems(out) {
+  const num = (v, max) => Math.min(max, Math.max(0, Math.round((parseFloat(v) || 0) * 10) / 10));
+  return (out && Array.isArray(out.items) ? out.items : []).slice(0, 15).filter((it) => it && typeof it === 'object').map((it) => ({
+    name: String(it.name || 'Food').slice(0, 60),
+    qty: num(it.qty, 100) || 1,
+    unit: String(it.unit || 'serving').slice(0, 20),
+    calories: Math.round(num(it.calories, 3000)),
+    protein: num(it.protein, 300),
+    carbs: num(it.carbs, 600),
+    fats: num(it.fats, 300),
+    fiber: num(it.fiber, 100),
+  })).filter((it) => it.calories > 0 || it.protein > 0 || it.carbs > 0 || it.fats > 0);
+}
+
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   const session = getSession(req);
@@ -72,39 +132,19 @@ export default async function handler(req, res) {
   if (!day.ok) return fail(res, 429, 'daily_limit', `You've used today's ${PER_DAY} AI estimates (photos and typed meals). Search or add food manually, or try again tomorrow.`);
 
   try {
-    if (!client) client = new Anthropic({ maxRetries: 1, timeout: 30_000 });
-    const msg = await client.beta.messages.create({
-      model: MODEL,
-      max_tokens: 4000,
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default',
-      output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },
-      messages: [{ role: 'user', content: `${PROMPT}\n\n<user_meal>${text}</user_meal>` }],
-    });
-
-    if (msg.stop_reason === 'refusal') return fail(res, 422, 'refused', "Couldn't read that. Try describing it differently.");
-    const raw = (msg.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
-    let out;
-    try { out = JSON.parse(raw); } catch { return fail(res, 502, 'bad_response', 'Could not read the estimate. Try again.'); }
-
-    const num = (v, max) => Math.min(max, Math.max(0, Math.round((parseFloat(v) || 0) * 10) / 10));
-    const items = (Array.isArray(out.items) ? out.items : []).slice(0, 15).map((it) => ({
-      name: String(it.name || 'Food').slice(0, 60),
-      qty: num(it.qty, 100) || 1,
-      unit: String(it.unit || 'serving').slice(0, 20),
-      calories: Math.round(num(it.calories, 3000)),
-      protein: num(it.protein, 300),
-      carbs: num(it.carbs, 600),
-      fats: num(it.fats, 300),
-      fiber: num(it.fiber, 100),
-    })).filter((it) => it.calories > 0 || it.protein > 0 || it.carbs > 0 || it.fats > 0);
+    if (!client) client = new Anthropic({ maxRetries: 1, timeout: 20_000 });
+    const out = await estimate(client, text);
+    if (out.refused) return fail(res, 422, 'refused', "Couldn't read that. Try describing it differently.");
+    if (!out.data) return fail(res, 502, 'bad_response', 'Could not read the estimate. Try again.');
+    const items = cleanItems(out.data);
     if (!items.length) return fail(res, 422, 'no_food', "Couldn't find any food in that. Try something like \"2 roti, 1 katori dal\".");
 
     res.status(200).json({ items, remainingToday: day.remaining });
   } catch (e) {
     logError('parse', e);
     if (e instanceof Anthropic.RateLimitError) return fail(res, 503, 'busy', 'Busy right now. Try again in a minute.');
-    if (e instanceof Anthropic.APIError) return fail(res, 502, 'upstream', 'Meal parsing is unavailable right now. Try again shortly.');
+    if (e instanceof Anthropic.APIConnectionTimeoutError) return fail(res, 504, 'timeout', 'That took too long. Try again, or split it into two shorter meals.');
+    if (e instanceof Anthropic.APIError) return fail(res, 502, 'upstream', `Meal parsing is unavailable right now (code ${e.status || 'network'}). Try again shortly.`);
     return fail(res, 500, 'server_error', 'Something went wrong. Try again.');
   }
 }
