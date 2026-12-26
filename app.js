@@ -1,11 +1,11 @@
 "use strict";
 
 /* ───────────────── data ───────────────── */
-// Generic starting point; every user sets their own targets in onboarding.
+// Stand-in numbers until setup works out the person's own (see plan.js).
 const DEFAULT_TARGETS = { calories:2000, protein:120, carbs:230, fats:65, fiber:30 };
 const DEFAULT_MAINTENANCE = 2400;
 const DEFAULT_WATER = 8;            // glasses of ~250 ml
-const KCAL_PER_KG = 7700;           // approx energy stored in 1 kg of body fat
+const KCAL_PER_KG = MacroPlan.KCAL_PER_KG;   // approx energy stored in 1 kg of body fat
 const GOAL_LABEL = { lose:"Lose weight", maintain:"Maintain", gain:"Build muscle" };
 
 const MACROS = [
@@ -253,7 +253,7 @@ function lastUser(){ try{ return localStorage.getItem(NS+"lastUser")||""; }catch
 function mirrorKey(u){ return NS+"mirror:"+(u||lastUser()||"anon"); }
 function readMirror(){ try{ const r=localStorage.getItem(mirrorKey()); return r?JSON.parse(r):{}; }catch(e){ return {}; } }
 function writeMirror(){ try{ localStorage.setItem(mirrorKey(state.user&&state.user.email), JSON.stringify(cache)); }catch(e){} }
-function forgetLocal(){ try{ const u=lastUser(); if(u) localStorage.removeItem(NS+"mirror:"+u); localStorage.removeItem(NS+"lastUser"); }catch(e){} }
+function forgetLocal(){ try{ const u=lastUser(); if(u) localStorage.removeItem(NS+"mirror:"+u); localStorage.removeItem(NS+"lastUser"); localStorage.removeItem(NS+"setup"); }catch(e){} }
 const store = {
   // Load the signed-in user's whole dataset once into an in-memory cache.
   async load(){
@@ -275,9 +275,11 @@ const store = {
   get(k){ return (k in cache) ? cache[k] : null; },
   all(){ return cache; },
   // Write-through: update cache + device mirror now, push to the database in the background.
-  set(k,v){
-    cache[k] = v; writeMirror();
-    fetch(API, { method:"POST", credentials:"same-origin", headers:{ "Content-Type":"application/json" }, body:JSON.stringify({ key:k, value:v }) })
+  set(k,v){ this.setAll({[k]:v}); },
+  // Several keys in one request, so they are saved together or not at all.
+  setAll(entries){
+    Object.assign(cache, entries); writeMirror();
+    fetch(API, { method:"POST", credentials:"same-origin", headers:{ "Content-Type":"application/json" }, body:JSON.stringify({ entries }) })
       .then(r=>{ offline = !r.ok; if(r.status===401) location.reload(); }).catch(()=>{ offline = true; });
   },
 };
@@ -291,6 +293,18 @@ const emptyDay = () => ({breakfast:[],lunch:[],snacks:[],dinner:[]});
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36)+Math.random().toString(36).slice(2));
 const dayShift = (key,n) => { const d=new Date(key+"T00:00"); d.setDate(d.getDate()+n); return fmtKey(d); };
 function mealForNow(){ const h=new Date().getHours(); return h<11?"breakfast":h<16?"lunch":h<19?"snacks":"dinner"; }
+/* Height and weight units. Everything is stored in cm and kg; this is only what people type and see.
+   Weight stays in kg unless the person picked lb in setup. */
+const LB=2.20462262;
+const wUnit = () => (store.get("units")||{}).w==="lb" ? "lb" : "kg";
+const wVal = (kg,u=wUnit()) => u==="lb" ? kg*LB : kg;
+const wKg  = (v,u=wUnit()) => u==="lb" ? Math.round(v/LB*100)/100 : round(v);
+function guessUnits(){
+  let tz=""; try{ tz=Intl.DateTimeFormat().resolvedOptions().timeZone||""; }catch(e){}
+  const lang=navigator.language||"", us=/^America\//.test(tz) && /^en-US/i.test(lang);
+  const feet=us || /Kolkata|Calcutta|London/.test(tz) || /-(IN|GB)$/i.test(lang);
+  return {h:feet?"ft":"cm", w:us?"lb":"kg"};
+}
 function dayHasFood(day){ return !!day && MEALS.some(m=>(day[m.key]||[]).length>0); }
 function streak(){
   let n=0, k=todayKey();
@@ -560,25 +574,9 @@ function suggestIdeas(t){
   return {rem, ideas:scored.slice(0,4)};
 }
 
-/* ───────────────── targets recalculation ───────────────── */
-const ACTIVITY = {sedentary:1.2, light:1.375, moderate:1.55, very:1.725};
-const PACE = {gentle:275, moderate:550, faster:825};          // daily kcal change for ~0.25 / 0.5 / 0.75 kg a week
-const GAIN_PACE = {gentle:150, moderate:300, faster:450};      // lean-gain surplus
-function recalc(s){
-  const sexAdj = s.sex==="female" ? -161 : s.sex==="male" ? 5 : -78;   // Mifflin-St Jeor; "other" uses the midpoint
-  const bmr = 10*s.weight + 6.25*s.height - 5*s.age + sexAdj;
-  const tdee = bmr*(ACTIVITY[s.activity]||1.55);
-  const shift = s.goal==="gain" ? (GAIN_PACE[s.pace]||300) : s.goal==="maintain" ? 0 : -(PACE[s.pace]||550);
-  const floor = s.sex==="female" ? 1200 : 1400;
-  const calories = Math.max(floor, Math.round((tdee+shift)/10)*10);
-  const protein = Math.round(s.weight*s.proteinPerKg);
-  const fats = Math.round(calories*0.27/9);
-  const carbs = Math.max(0, Math.round((calories-protein*4-fats*9)/4));
-  const fiber = Math.min(40, Math.round(calories/1000*14));
-  return {calories, protein, carbs, fats, fiber, tdee:Math.round(tdee)};
-}
-
 /* ───────────────── status / pace copy ───────────────── */
+// True while someone is on the stand-in numbers: setup skipped and nothing typed in Profile.
+const onStandard = () => !state.profile && !store.get("targets");
 const goal = () => (state.profile&&state.profile.goal) || "lose";
 function calorieStatus(t){
   const tgt=state.targets.calories, diff=Math.round(tgt-t.calories);
@@ -662,8 +660,9 @@ function weekStrip(){
 }
 function greeting(){
   const first=(state.user&&state.user.name||"").split(" ")[0];
-  const g=GOAL_LABEL[goal()];
-  return (first && state.date===todayKey() ? `Hi ${first} · ` : "") + `Goal: ${g.toLowerCase()}`;
+  const hi=first && state.date===todayKey() ? `Hi ${first}` : "";
+  if(onStandard()) return hi || "Your day";     // they haven't told us a goal, so don't claim one
+  return (hi?hi+" · ":"") + `Goal: ${GOAL_LABEL[goal()].toLowerCase()}`;
 }
 
 function plateHero(t){
@@ -730,11 +729,11 @@ function deficitCard(t){
     <div class="sec-label">${ICONS.flame(14)} Energy balance<span class="aside num">burn ~${fmt(m)} kcal</span></div>
     <div class="bal-head">
       <div class="bal-big num">${surplus?"+":"−"}${fmt(Math.abs(deficit))}<small>kcal ${surplus?"surplus":"deficit"}</small></div>
-      <span class="bal-kg num ${surplus&&goal()==="lose"?"over":""}">${surplus?"+":"−"}${kgWeek.toFixed(2)} kg/wk</span>
+      <span class="bal-kg num ${surplus&&goal()==="lose"?"over":""}">${surplus?"+":"−"}${wVal(kgWeek).toFixed(2)} ${wUnit()}/wk</span>
     </div>
     <div class="bal-bar ${surplus?"over":""}"><i style="width:${surplus?100:eatenPct}%"></i></div>
-    <div class="bal-cap num"><span>Eaten <b>${fmt(consumed)}</b></span><span>${kgDay.toFixed(2)} kg ${surplus?"gained":"lost"} today</span></div>
-    <div class="def-note">The weekly figure assumes every day looks like today. About 7,700 kcal is 1 kg of body weight.</div>
+    <div class="bal-cap num"><span>Eaten <b>${fmt(consumed)}</b></span><span>${wVal(kgDay).toFixed(2)} ${wUnit()} ${surplus?"gained":"lost"} today</span></div>
+    <div class="def-note">The weekly figure assumes every day looks like today. About ${wUnit()==="lb"?"3,500 kcal is 1 lb":"7,700 kcal is 1 kg"} of body weight.</div>
   </div>`;
 }
 function waterCard(){
@@ -806,6 +805,7 @@ function renderToday(){
       <div><div class="eyebrow">${esc(greeting())}</div><div class="h-title">${esc(dateLabel())}</div></div>
       ${isToday?"":`<button class="back-today pressable" data-act="goToday">Back to today</button>`}
     </div>
+    ${setupNudge()}
     ${plateHero(t)}
     ${macroTiles(t)}
     ${suggestCard(t)}
@@ -896,14 +896,14 @@ function renderTrends(){
 function weightCard(){
   const w=store.get("weights")||{};
   const keys=Object.keys(w).sort().slice(-30);
-  const pts=keys.map(k=>({k, v:+w[k]}));
-  const todayV=w[todayKey()]||"";
+  const u=wUnit(), pts=keys.map(k=>({k, v:round(wVal(+w[k]))}));
+  const todayV=w[todayKey()]?round(wVal(+w[todayKey()])):"";
   let chart="", now="";
   if(pts.length>=1){
     const last=pts[pts.length-1].v;
     const change=pts.length>=2?round(last-pts[0].v):0;
-    now=`<div class="wt-now"><span class="v num">${last}<small> kg</small></span>
-      ${pts.length>=2?`<span class="delta num ${change>0?"up":""}">${change>0?"+":change<0?"−":""}${Math.abs(change)} kg</span>`:""}</div>`;
+    now=`<div class="wt-now"><span class="v num">${last}<small> ${u}</small></span>
+      ${pts.length>=2?`<span class="delta num ${change>0?"up":""}">${change>0?"+":change<0?"−":""}${Math.abs(change)} ${u}</span>`:""}</div>`;
   }
   if(pts.length>=2){
     const vs=pts.map(p=>p.v), lo=Math.min(...vs), hi=Math.max(...vs), span=(hi-lo)||1;
@@ -926,7 +926,7 @@ function weightCard(){
     <div class="sec-label">${ICONS.scale(14)} Weight</div>
     ${now}${chart}
     <div class="wt-row" style="margin:16px 0 0">
-      <div class="field"><label for="wtIn">Today's weight (kg)</label><input id="wtIn" type="number" inputmode="decimal" step="0.1" min="20" max="400" value="${todayV}"></div>
+      <div class="field"><label for="wtIn">Today's weight (${u})</label><input id="wtIn" type="number" inputmode="decimal" step="0.1" min="${u==="lb"?44:20}" max="${u==="lb"?880:400}" value="${todayV}"></div>
       <button class="wt-save pressable" data-act="saveWeight">Save</button>
     </div>
   </div>`;
@@ -1039,8 +1039,8 @@ function renderSummary(){
       <div class="sec-label">${ICONS.flame(14)} ${sp?"Weight-gain estimate":"Weight-loss estimate"}<span class="aside num">vs ~${fmt(m)} burn</span></div>
       <div class="def-stats">
         <div class="def-cell"><div class="def-v num" style="color:${col}">${fmt(Math.abs(def))}</div><div class="def-l">${sp?"surplus kcal":"deficit kcal"}</div></div>
-        <div class="def-cell"><div class="def-v num" style="color:${col}">${kd.toFixed(2)}<span class="def-u">kg</span></div><div class="def-l">${sp?"gain today":"loss today"}</div></div>
-        <div class="def-cell"><div class="def-v num" style="color:${col}">${kw.toFixed(2)}<span class="def-u">kg</span></div><div class="def-l">${sp?"gain a week":"loss a week"}</div></div>
+        <div class="def-cell"><div class="def-v num" style="color:${col}">${wVal(kd).toFixed(2)}<span class="def-u">${wUnit()}</span></div><div class="def-l">${sp?"gain today":"loss today"}</div></div>
+        <div class="def-cell"><div class="def-v num" style="color:${col}">${wVal(kw).toFixed(2)}<span class="def-u">${wUnit()}</span></div><div class="def-l">${sp?"gain a week":"loss a week"}</div></div>
       </div>
     </div>
 
@@ -1058,126 +1058,270 @@ function renderSummary(){
   `;
 }
 
-/* ───────────────── profile form (onboarding + recalculate) ───────────────── */
-let settingsTab="manual";
-const BLANK_PROFILE={sex:"", age:"", height:"", weight:"", activity:"moderate", goal:"lose", pace:"moderate", proteinPerKg:1.6};
-let draft={...BLANK_PROFILE};
+/* ───────────────── your details → your plan (setup + Profile) ─────────────────
+   People type only what they know about themselves. plan.js does the maths. */
+let settingsTab=null;                       // decided the first time Profile opens
+const BLANK_PROFILE={sex:"", age:"", height:"", weight:"", activity:"", goal:"", pace:"moderate"};
+let draft={...BLANK_PROFILE};               // facts in cm and kg
+let typed={};                               // what's in the boxes, in the units the person chose
+const FIELDS=["goal","sex","age","height","weight","activity"];
+
+function fillTyped(){
+  const cm=+draft.height, kg=+draft.weight, inches=Math.round(cm/2.54);
+  typed.cm=cm?round(cm):""; typed.ft=cm?Math.floor(inches/12):""; typed.inch=cm?inches%12:"";
+  typed.wt=kg?round(wVal(kg,typed.u.w)):"";
+}
+function readTyped(k){
+  if(k==="cm") draft.height=typed.cm;
+  if(k==="ft"||k==="inch") draft.height = typed.ft===""&&typed.inch==="" ? "" : round((+typed.ft||0)*30.48+(+typed.inch||0)*2.54);
+  if(k==="wt") draft.weight = typed.wt==="" ? "" : wKg(+typed.wt, typed.u.w);
+}
+function startDraft(){
+  draft={...BLANK_PROFILE, ...MacroPlan.fromProfile(state.profile)};
+  if(state.profile){                        // start from the latest weigh-in, not the weight from setup day
+    const w=store.get("weights")||{}, last=Object.keys(w).sort().pop();
+    if(last && +w[last]>0) draft.weight=+w[last];
+  }
+  typed={u:{...(state.profile?{h:guessUnits().h,w:"kg"}:guessUnits()), ...(store.get("units")||{})}};
+  fillTyped();
+}
+
+const ICON_GOAL=()=>({lose:ICONS.trendDown(20), maintain:ICONS.minus(20), gain:ICONS.trophy(20)});
+const ACT_OPTS=[
+  ["sedentary","Mostly sitting","Desk job or driving, little exercise"],
+  ["light","Lightly active","Exercise 1 or 2 days a week, or on your feet part of the day"],
+  ["moderate","Active","Exercise 3 to 5 days a week, or on your feet most of the day"],
+  ["very","Very active","Hard training 6 or 7 days a week, or physical work all day"]];
+const errBox = k => `<div class="ferr" id="err_${k}" role="alert"></div>`;
 function choiceRow(key, opts, cls=""){
-  return `<div class="choice-grid ${cls}" role="radiogroup">${opts.map(([v,l])=>
-    `<button type="button" class="choice ${String(draft[key])===String(v)?"on":""}" role="radio" aria-checked="${String(draft[key])===String(v)}" data-pf="${key}" data-v="${v}">${l}</button>`).join("")}</div>`;
+  return `<div class="choice-grid ${cls}" role="radiogroup">${opts.map(([v,l,s])=>
+    `<button type="button" class="choice ${draft[key]===v?"on":""}" role="radio" aria-checked="${draft[key]===v}" data-pf="${key}" data-v="${v}">${l}${s?`<small class="num">${s}</small>`:""}</button>`).join("")}</div>`;
 }
 function optList(key, opts){
   return `<div class="opt-list" role="radiogroup">${opts.map(([v,t,s,ic])=>
-    `<button type="button" class="opt pressable ${String(draft[key])===String(v)?"on":""}" role="radio" aria-checked="${String(draft[key])===String(v)}" data-pf="${key}" data-v="${v}">
+    `<button type="button" class="opt pressable ${draft[key]===v?"on":""}" role="radio" aria-checked="${draft[key]===v}" data-pf="${key}" data-v="${v}">
       <span class="oi">${ic}</span><span><span class="ot" style="display:block">${t}</span><span class="os" style="display:block">${s}</span></span>
-    </button>`).join("")}</div>`;
+    </button>`).join("")}</div>${errBox(key)}`;
 }
-const ACT_OPTS=[["sedentary","Mostly sitting","Desk job, little exercise"],["light","Lightly active","Exercise 1 to 3 times a week"],["moderate","Active","Exercise 3 to 5 times a week"],["very","Very active","Hard training 6 to 7 days a week"]];
+function unitSwitch(k, opts){
+  return `<span class="unit-sw" role="group" aria-label="Unit">${opts.map(([v,l])=>`<button type="button" class="${typed.u[k]===v?"on":""}" aria-pressed="${typed.u[k]===v}" data-unit="${k}" data-v="${v}">${l}</button>`).join("")}</span>`;
+}
 function bodyFields(){
-  return `<div class="field"><label>Sex (used in the calorie formula)</label></div>
-    ${choiceRow("sex",[["female","Female"],["male","Male"],["other","Rather not say"]])}
-    <div class="grid2">
-      <div class="field"><label for="pf_age">Age</label><input id="pf_age" type="number" inputmode="numeric" min="13" max="100" data-pn="age" value="${draft.age}"></div>
-      <div class="field"><label for="pf_height">Height (cm)</label><input id="pf_height" type="number" inputmode="decimal" min="120" max="230" data-pn="height" value="${draft.height}"></div>
-      <div class="field"><label for="pf_weight">Weight (kg)</label><input id="pf_weight" type="number" inputmode="decimal" min="30" max="300" data-pn="weight" value="${draft.weight}"></div>
-      <div class="field"><label for="pf_ppk">Protein (g per kg)</label><input id="pf_ppk" type="number" inputmode="decimal" step="0.1" min="0.8" max="2.4" data-pn="proteinPerKg" value="${draft.proteinPerKg}"></div>
-    </div>`;
-}
-function paceChoices(){
-  return draft.goal==="gain"
-    ? [["gentle","Slow"],["moderate","Steady"],["faster","Faster"]]
-    : [["gentle","0.25 kg/wk"],["moderate","0.5 kg/wk"],["faster","0.75 kg/wk"]];
+  const inp=(id,k,label,mode,unit)=>`<span class="uin"><input id="${id}" type="number" inputmode="${mode}" min="0" step="any" data-ty="${k}" value="${typed[k]}" aria-label="${label}"><i>${unit}</i></span>`;
+  return `<div class="field"><label>Sex, for the calorie formula</label></div>
+    ${choiceRow("sex",[["female","Female"],["male","Male"],["other","Rather not say"]])}${errBox("sex")}
+    <div class="field"><label for="pf_age">Age</label>
+      <span class="uin"><input id="pf_age" type="number" inputmode="numeric" min="18" max="100" data-pn="age" value="${draft.age}"><i>years</i></span>${errBox("age")}</div>
+    <div class="field"><div class="flab"><label for="${typed.u.h==="ft"?"pf_ft":"pf_cm"}">Height</label>${unitSwitch("h",[["ft","ft"],["cm","cm"]])}</div>
+      ${typed.u.h==="ft"?`<div class="grid2">${inp("pf_ft","ft","Height, feet","numeric","ft")}${inp("pf_in","inch","Height, inches","decimal","in")}</div>`:inp("pf_cm","cm","Height in centimetres","decimal","cm")}${errBox("height")}</div>
+    <div class="field"><div class="flab"><label for="pf_wt">Weight</label>${unitSwitch("w",[["kg","kg"],["lb","lb"]])}</div>
+      ${inp("pf_wt","wt",`Weight in ${typed.u.w==="lb"?"pounds":"kilograms"}`,"decimal",typed.u.w)}${errBox("weight")}</div>`;
 }
 function profileForm(){
   return `${bodyFields()}
-    <div class="field" style="margin-top:12px"><label for="pf_act">Activity level</label>
+    <div class="field" style="margin-top:12px"><label for="pf_act">How active are you?</label>
       <select id="pf_act" data-ps="activity">
-        ${ACT_OPTS.map(([v,l,s])=>`<option value="${v}" ${draft.activity===v?"selected":""}>${l}: ${s.toLowerCase()}</option>`).join("")}
-      </select></div>
+        ${draft.activity?"":`<option value="" selected disabled>Pick the closest one</option>`}
+        ${ACT_OPTS.map(([v,l,s])=>`<option value="${v}" ${draft.activity===v?"selected":""}>${l}: ${s.charAt(0).toLowerCase()+s.slice(1)}</option>`).join("")}
+      </select>${errBox("activity")}</div>
     <div class="field"><label>Goal</label></div>
-    ${choiceRow("goal",[["lose","Lose weight"],["maintain","Maintain"],["gain","Build muscle"]])}
-    ${draft.goal==="maintain"?"":`<div class="field"><label>Pace</label></div>${choiceRow("pace", paceChoices())}`}
-    <div id="pfErr" class="lock-err" role="alert" style="color:var(--over-ink)"></div>`;
+    ${choiceRow("goal",[["lose","Lose weight"],["maintain","Maintain"],["gain","Build muscle"]])}${errBox("goal")}`;
 }
-function readDraft(){
-  const ok = draft.sex && +draft.age>=13 && +draft.age<=100 && +draft.height>=120 && +draft.height<=230 && +draft.weight>=30 && +draft.weight<=300;
-  if(!ok) return null;
-  return {sex:draft.sex, age:+draft.age, height:+draft.height, weight:+draft.weight, activity:draft.activity, goal:draft.goal, pace:draft.pace, proteinPerKg:Math.min(2.4,Math.max(0.8,+draft.proteinPerKg||1.6))};
+/* Shows what's wrong next to each box. True when these fields are all fine. */
+function showErrors(root, keys){
+  const e=MacroPlan.check(draft); let first=null;
+  keys.forEach(k=>{ const el=root.querySelector("#err_"+k); if(!el) return; el.textContent=e[k]||""; if(e[k]&&!first) first=el; });
+  if(first){
+    first.scrollIntoView({block:"center",behavior:"smooth"});
+    first.closest(".field")?.querySelector("input")?.focus({preventScroll:true});
+  }
+  return !keys.some(k=>e[k]);
 }
-function bindProfileForm(root, rerender){
-  root.querySelectorAll("[data-pf]").forEach(b=>b.addEventListener("click",()=>{ draft[b.dataset.pf]=b.dataset.v; rerender(); }));
-  root.querySelectorAll("[data-pn]").forEach(i=>i.addEventListener("input",()=>{ draft[i.dataset.pn]=i.value; }));
-  root.querySelectorAll("[data-ps]").forEach(i=>i.addEventListener("change",()=>{ draft[i.dataset.ps]=i.value; }));
+function bindForm(root, rerender, onPick){
+  const clear=k=>{ const el=root.querySelector("#err_"+k); if(el) el.textContent=""; };
+  root.querySelectorAll("[data-pf]").forEach(b=>b.addEventListener("click",()=>{
+    const k=b.dataset.pf; draft[k]=b.dataset.v; clear(k);
+    b.parentElement.querySelectorAll("[data-pf]").forEach(x=>{ const on=x===b; x.classList.toggle("on",on); x.setAttribute("aria-checked",on); });
+    if(onPick) onPick(k);
+  }));
+  root.querySelectorAll("[data-pn]").forEach(i=>i.addEventListener("input",()=>{ draft[i.dataset.pn]=i.value; clear(i.dataset.pn); if(onPick) onPick(i.dataset.pn); }));
+  root.querySelectorAll("[data-ty]").forEach(i=>i.addEventListener("input",()=>{ const k=i.dataset.ty; typed[k]=i.value; readTyped(k); const f=k==="wt"?"weight":"height"; clear(f); if(onPick) onPick(f); }));
+  root.querySelectorAll("[data-ps]").forEach(i=>i.addEventListener("change",()=>{ draft[i.dataset.ps]=i.value; clear(i.dataset.ps); }));
+  root.querySelectorAll("[data-unit]").forEach(b=>b.addEventListener("click",()=>{
+    if(typed.u[b.dataset.unit]===b.dataset.v) return;
+    typed.u[b.dataset.unit]=b.dataset.v; fillTyped(); rerender();
+  }));
 }
-function applyProfile(prof){
-  const r=recalc(prof);
+
+/* ── the plan: what we worked out, why, and room to change it ── */
+const PLAN_UI={adjust:false};
+function planBody(prev){
+  const opts=MacroPlan.paces(draft);
+  if(opts.length && !opts.some(o=>o.pace===draft.pace)) draft.pace="moderate";
+  const r=MacroPlan.plan(draft), n=r.notes, u=typed.u.w;
+  const rate=kg=>{ const v=Math.abs(wVal(kg,u)); return `${v<0.095?v.toFixed(2):String(Math.round(v*(u==="lb"?10:20))/(u==="lb"?10:20))} ${u}`; };
+  const gap=Math.abs(Math.round(r.gap/10)*10);
+  const sum = gap<50 ? "Eating about the same keeps you steady."
+    : r.gap>0 ? `Eating about ${fmt(gap)} less should take off roughly ${rate(r.weeklyKg)} a week.`
+    : `Eating about ${fmt(gap)} more should add roughly ${rate(r.weeklyKg)} a week.`;
+  const note = n.underweight ? "You're already light for your height, so this plan keeps you steady instead of cutting calories. If you want to lose more, speak to a doctor first."
+    : n.noDeficit ? `Your body burns close to the least you should eat, so food alone won't shift much. Moving more will help more than eating less.`
+    : n.atFloor && !+draft.caloriesOwn ? `We don't go below ${fmt(r.floor)} kcal a day, because less than that makes it hard to get enough nutrients.`
+    : n.slowed && draft.pace==="faster" ? "We've eased this a little. Losing more than 1% of your weight a week tends to cost muscle." : "";
+  const food=name=>FOODS.find(f=>f.name===name), dal=food("Moong Dal (1 bowl)"), pan=food("Paneer");
+  const per=round(r.perKg), kgWord=u==="lb"?`${Math.round(r.perKg/LB*100)/100} g for each lb`:`${per} g for each kg`;
+  const pWhy = r.ownProtein ? `Your own number. We'd suggest ${r.suggestedProtein} g.`
+    : `${n.weightCapped?`Based on your height and weight`:`${kgWord} you weigh`}${r.goal==="lose"?", so you lose fat and keep muscle":r.goal==="gain"?", which is what muscle needs to grow":", to keep the muscle you have"}. A bowl of moong dal has about ${dal.p} g, 100 g of paneer about ${pan.p} g.`;
+  const rows=[["protein","Protein",pWhy],["carbs","Carbs","Your main fuel: roti, rice, fruit."],["fats","Fats","For hormones and feeling full: ghee, oil, nuts."],["fiber","Fiber","Good for digestion: dal, vegetables, fruit."]];
+  const step=(k,l,v,unit,lo,hi)=>`<div class="adj-row"><span>${l}</span>
+      <button type="button" class="round-btn pressable" data-adj="${k}" data-d="-1" aria-label="Less ${l.toLowerCase()}" ${v<=lo?"disabled":""}>${ICONS.minus(18)}</button>
+      <b class="num" aria-live="polite">${fmt(v)}<small> ${unit}</small></b>
+      <button type="button" class="round-btn pressable" data-adj="${k}" data-d="1" aria-label="More ${l.toLowerCase()}" ${v>=hi?"disabled":""}>${ICONS.plus(18)}</button></div>`;
+  const changed=!!(+draft.caloriesOwn||+draft.proteinOwn);
+  return `
+    <div class="ob-result">
+      <div class="rk">Eat about</div>
+      <div class="rv num">${fmt(r.calories)}<small>kcal a day</small></div>
+      <div class="rx num">You burn about ${fmt(Math.round(r.tdee/10)*10)} a day. ${sum}</div>
+      ${prev?`<div class="rx rp num">Your targets now: ${fmt(prev.calories)} kcal and ${Math.round(prev.protein)} g protein.</div>`:""}
+    </div>
+    ${note?`<div class="ob-note">${ICONS.bulb(17)}<span>${note}</span></div>`:""}
+    ${opts.length>1&&!+draft.caloriesOwn?`<div class="field" style="margin-top:14px"><label>Speed. Steady suits most people.</label></div>
+      ${choiceRow("pace",opts.map(o=>[o.pace,{gentle:"Gentle",moderate:"Steady",faster:"Faster"}[o.pace],`${rate(o.weeklyKg)} a week`]),opts.length===2?"two":"")}`:""}
+    <div class="why-list">${rows.map(([k,l,w])=>`<div class="why ${k==="protein"?"hero":""}"><span class="dot" style="background:${MACRO_BY[k].color}"></span>
+      <span class="wt"><b>${l}</b><small>${w}</small></span><b class="wv num">${r[k]}<small> g</small></b></div>`).join("")}</div>
+    ${PLAN_UI.adjust?`<div class="adj"><div class="adj-h">Change your numbers</div>
+      ${step("calories","Calories",r.calories,"kcal",r.floor,r.maxCalories)}
+      ${step("protein","Protein",r.protein,"g",r.minProtein,r.maxProtein)}
+      <p class="hint">Carbs and fats adjust to fit.</p>
+      ${changed?`<button type="button" class="btn-ghost pressable" data-adj="reset">${ICONS.rotate(13)} Back to what we worked out</button>`:""}</div>`
+      :`<button type="button" class="btn-ghost pressable" data-adj="open">Have your own numbers? Change them</button>`}
+    <p class="ob-fine">Estimates for healthy adults, not medical advice. If you're pregnant, breastfeeding or have a condition such as kidney disease or diabetes, ask your doctor for your numbers.</p>`;
+}
+function bindPlan(root, rerender){
+  root.querySelectorAll('[data-pf="pace"]').forEach(b=>b.addEventListener("click",()=>{ draft.pace=b.dataset.v; rerender(); }));
+  root.querySelectorAll("[data-adj]").forEach(b=>b.addEventListener("click",()=>{
+    const k=b.dataset.adj, d=+b.dataset.d, r=MacroPlan.plan(draft);
+    if(k==="open") PLAN_UI.adjust=true;
+    else if(k==="reset"){ delete draft.caloriesOwn; delete draft.proteinOwn; }
+    else if(k==="calories") draft.caloriesOwn=Math.min(r.maxCalories,Math.max(r.floor,(d>0?Math.floor(r.calories/50)+1:Math.ceil(r.calories/50)-1)*50));
+    else if(k==="protein") draft.proteinOwn=Math.round(Math.min(r.maxProtein,Math.max(r.minProtein,r.protein+d*5))/draft.weight*1e4)/1e4;
+    rerender(k==="open"?".adj":null);
+    if(d) root.querySelector(`[data-adj="${k}"][data-d="${d}"]`)?.focus({preventScroll:true});
+  }));
+}
+/* Save the details, the targets and today's weight in one go. */
+function applyPlan(d, extra={}){
+  const r=MacroPlan.plan(d);
+  const prof={sex:d.sex, age:+d.age, height:+d.height, weight:+d.weight, activity:d.activity, goal:r.goal, pace:d.pace||"moderate"};
+  if(+d.proteinOwn) prof.proteinOwn=+d.proteinOwn;
   state.profile=prof;
   state.targets={calories:r.calories,protein:r.protein,carbs:r.carbs,fats:r.fats,fiber:r.fiber};
   state.maintenance=r.tdee;
-  store.set("profile",prof); store.set("targets",state.targets); store.set("maintenance",state.maintenance);
-  const w=store.get("weights")||{}; if(!w[todayKey()]){ w[todayKey()]=prof.weight; store.set("weights",w); }
+  store.setAll({profile:prof, targets:state.targets, maintenance:r.tdee, ...extra});
+}
+function saveDraftPlan(extra={}){
+  const w={...(store.get("weights")||{})}, last=Object.keys(w).sort().pop();
+  if(!last || Math.abs(+w[last]-draft.weight)>0.05){ w[todayKey()]=+draft.weight; extra={...extra, weights:w}; }
+  applyPlan(draft, {...extra, units:typed.u});
 }
 
-/* First-run onboarding: one question per screen, then the plan */
+/* First run: three short questions, then the plan. */
+const SETUP_KEY=NS+"setup";                 // unfinished answers, kept on this device until setup is done
 function openOnboarding(){
-  draft={...BLANK_PROFILE, ...(state.profile||{})};
-  let step=0;
-  const STEPS=4;
-  const icon={lose:ICONS.trendDown(20), maintain:ICONS.minus(20), gain:ICONS.trophy(20)};
-  function bodyOk(){ return draft.sex && +draft.age>=13 && +draft.age<=100 && +draft.height>=120 && +draft.height<=230 && +draft.weight>=30 && +draft.weight<=300; }
+  startDraft(); PLAN_UI.adjust=false;
+  let step=0, timer=null;
+  const STEPS=4, me=(state.user&&state.user.email)||"";
+  try{ const s=JSON.parse(localStorage.getItem(SETUP_KEY)||"null");
+    if(s && s.me===me && !state.profile){ draft={...draft,...s.draft}; typed.u={...typed.u,...s.u}; fillTyped(); step=Math.min(+s.step||0,STEPS-1); } }catch(e){}
+  const keep=()=>{ try{ localStorage.setItem(SETUP_KEY,JSON.stringify({me,draft,u:typed.u,step})); }catch(e){} };
+  const drop=()=>{ try{ localStorage.removeItem(SETUP_KEY); }catch(e){} };
+  const NEED=[["goal"],["sex","age","height","weight"],["activity"]];
+  const okTo=n=>{ const e=MacroPlan.check(draft); return !NEED.slice(0,n).flat().some(k=>e[k]); };
+  while(step>0 && !okTo(step)) step--;
   function content(){
+    const ic=ICON_GOAL();
     if(step===0) return `<div class="ob-q">What's your goal?</div>
-      <p class="ob-lead">We'll build your daily calories and protein around it. You can change it any time.</p>
-      ${optList("goal",[["lose","Lose fat","Steady deficit, keep muscle",icon.lose],["maintain","Stay where I am","Eat at maintenance",icon.maintain],["gain","Build muscle","Small surplus, high protein",icon.gain]])}`;
+      <p class="ob-lead">Three quick questions, then we work out your calories, protein and the rest for you.</p>
+      ${optList("goal",[["lose","Lose fat","Eat a little less than you burn and keep your muscle",ic.lose],["maintain","Stay where I am","Eat about as much as you burn",ic.maintain],["gain","Build muscle","Eat a little more, with extra protein",ic.gain]])}`;
     if(step===1) return `<div class="ob-q">A bit about you</div>
-      <p class="ob-lead">Used only to estimate how much you burn in a day.</p>
-      ${bodyFields()}<div id="pfErr" class="lock-err" role="alert" style="color:var(--over-ink)"></div>`;
+      <p class="ob-lead">This tells us how much your body burns and how much protein it needs. Your best guess is fine.</p>${bodyFields()}`;
     if(step===2) return `<div class="ob-q">How active are you?</div>
-      <p class="ob-lead">Count workouts and how much you move at work.</p>
-      ${optList("activity",ACT_OPTS.map(([v,t,s],i)=>[v,t,s,`<span class="num" style="font-weight:700">${i+1}</span>`]))}
-      ${draft.goal==="maintain"?"":`<div class="field" style="margin-top:20px"><label>${draft.goal==="gain"?"How fast do you want to gain?":"How fast do you want to lose?"}</label></div>${choiceRow("pace",paceChoices())}`}`;
-    const prof=readDraft(); const r=prof?recalc(prof):null;
-    if(!r) return `<div class="ob-q">Almost there</div><p class="ob-lead">Go back and fill in your details.</p>`;
-    const cells=[["Protein",r.protein,"var(--protein)"],["Carbs",r.carbs,"var(--carbs)"],["Fats",r.fats,"var(--fats)"],["Fiber",r.fiber,"var(--fiber)"]];
+      <p class="ob-lead">Think of a normal week. If you're between two, pick the lower one.</p>
+      ${optList("activity",ACT_OPTS.map(([v,t,s],i)=>[v,t,s,`<span class="num" style="font-weight:700">${i+1}</span>`]))}`;
     return `<div class="ob-q">Your daily plan</div>
-      <p class="ob-lead">Built from your details. Adjust it any time in Profile.</p>
-      <div class="ob-result">
-        <div class="rk">Eat about</div>
-        <div class="rv num">${fmt(r.calories)}<small>kcal a day</small></div>
-        <div class="rx num">You burn roughly ${fmt(r.tdee)} kcal a day. ${prof.goal==="lose"?`That's a deficit of about ${fmt(r.tdee-r.calories)} kcal.`:prof.goal==="gain"?`That's a surplus of about ${fmt(r.calories-r.tdee)} kcal.`:"That keeps you steady."}</div>
-      </div>
-      <div class="ob-macros">${cells.map(([l,v,c])=>`<div><b class="num">${v}g</b><span><i class="dot" style="background:${c};width:7px;height:7px"></i>${l}</span></div>`).join("")}</div>
-      <p class="ob-fine">Estimates only, not medical advice. If you're pregnant, under 18 or managing a health condition, check your targets with a professional.</p>`;
+      <p class="ob-lead">Worked out from your answers. You can change it any time in Profile.</p>${planBody()}`;
   }
-  function mount(){
-    sheet.className="sheet tall";
+  function next(){
+    clearTimeout(timer);
+    if(!showErrors(sheet, NEED[step])) return;
+    step++; keep(); mount();
+  }
+  function skip(){
+    clearTimeout(timer); keep(); store.set("onboarded",true); closeSheet(); render();
+    if(!store.get("toured")) setTimeout(startTour,380);
+  }
+  function mount(scrollTo){
+    const top=scrollTo!==undefined?sheet.querySelector(".ob-body")?.scrollTop:0;
+    sheet.className="sheet tall setup";
     sheet.innerHTML=`<div class="grip"></div><div class="ob">
       <div class="ob-top">
         ${step>0?`<button class="sheet-x pressable" data-ob="back" aria-label="Back">${ICONS.chevL(18)}</button>`:""}
         <div class="ob-progress"><i style="width:${(step+1)/STEPS*100}%"></i></div>
         <span class="ob-step num">${step+1} of ${STEPS}</span>
-        <button class="sheet-x pressable" data-ob="skip" aria-label="Skip setup">${ICONS.x(18)}</button>
+        <button class="sheet-x pressable" data-ob="skip" aria-label="Skip setup for now">${ICONS.x(18)}</button>
       </div>
       <div class="ob-body">${content()}</div>
       <div class="ob-foot">
-        ${step<STEPS-1?`<button class="btn-primary pressable" data-ob="next">Continue ${ICONS.chevR(17)}</button>`
+        ${step<STEPS-1?`<button class="btn-primary pressable" data-ob="next">${step===STEPS-2?"See my plan":"Continue"} ${ICONS.chevR(17)}</button>`
           :`<button class="btn-primary btn-lime pressable" data-ob="save">${ICONS.check(17)} Start logging</button>`}
-        ${step===0?`<button class="btn-ghost pressable" data-ob="skip">Skip and use standard targets</button>`:""}
+        ${step===0?`<button class="btn-ghost pressable" data-ob="skip">Skip for now</button>`:""}
       </div></div>`;
-    bindProfileForm(sheet, mount);
-    sheet.querySelectorAll('[data-ob="skip"]').forEach(b=>b.addEventListener("click",()=>{ store.set("onboarded",true); closeSheet(); if(!store.get("toured")) setTimeout(startTour,380); }));
-    sheet.querySelector('[data-ob="back"]')?.addEventListener("click",()=>{ step--; mount(); });
-    sheet.querySelector('[data-ob="next"]')?.addEventListener("click",()=>{
-      if(step===1 && !bodyOk()){ document.getElementById("pfErr").textContent="Pick an option for sex and fill in age, height and weight."; return; }
-      step++; mount();
-    });
+    const body=sheet.querySelector(".ob-body");
+    if(top) body.scrollTop=top;
+    if(scrollTo) body.querySelector(scrollTo)?.scrollIntoView({block:"center"});
+    if(step===STEPS-1) bindPlan(sheet, sel=>{ keep(); mount(sel||null); });
+    // One tap answers the single-choice screens; the short pause shows what was picked.
+    else bindForm(sheet, ()=>{ keep(); mount(null); }, k=>{ keep(); if(k==="goal"||k==="activity"){ clearTimeout(timer); timer=setTimeout(next,220); } });
+    sheet.querySelectorAll('[data-ob="skip"]').forEach(b=>b.addEventListener("click",skip));
+    sheet.querySelector('[data-ob="back"]')?.addEventListener("click",()=>{ clearTimeout(timer); step--; keep(); mount(); });
+    sheet.querySelector('[data-ob="next"]')?.addEventListener("click",next);
+    sheet.querySelectorAll(".ob-body input").forEach(i=>i.addEventListener("keydown",e=>{ if(e.key==="Enter"){ e.preventDefault(); next(); } }));
     sheet.querySelector('[data-ob="save"]')?.addEventListener("click",()=>{
-      const prof=readDraft(); if(!prof){ step=1; mount(); return; }
-      applyProfile(prof); store.set("onboarded",true); closeSheet(); render();
-      if(!store.get("toured")) setTimeout(startTour,380); else toast("Your plan is set. Snap your first meal");
+      saveDraftPlan({onboarded:true}); drop(); closeSheet(); render();
+      if(!store.get("toured")) setTimeout(startTour,380); else toast("Your plan is set. Log your first meal");
     });
   }
-  mount(); scrim.classList.add("on");
+  runSheetCleanup(); sheetGen++; mount(); scrim.classList.add("on");
+}
+/* From Profile: show the new numbers next to the current ones, save only if they say so. */
+function openPlanSheet(){
+  delete draft.caloriesOwn; PLAN_UI.adjust=false;
+  const prev={...state.targets}, first=onStandard();
+  function mount(scrollTo){
+    const top=sheet.querySelector(".ob-body")?.scrollTop||0;
+    openSheet(`<div class="grip"></div><div class="ob">
+      <div class="sheet-head"><div class="sheet-title">Your new plan</div><button class="sheet-x pressable" data-pl="close" aria-label="Close">${ICONS.x(18)}</button></div>
+      <div class="ob-body" style="padding-top:4px">${planBody(first?null:prev)}</div>
+      <div class="ob-foot"><button class="btn-primary btn-lime pressable" data-pl="save">${ICONS.check(17)} Use these targets</button>
+        <button class="btn-ghost pressable" data-pl="close">Keep what I have</button></div></div>`,"tall");
+    const body=sheet.querySelector(".ob-body");
+    if(scrollTo!==undefined) body.scrollTop=top;
+    if(scrollTo) body.querySelector(scrollTo)?.scrollIntoView({block:"center"});
+    bindPlan(sheet, sel=>mount(sel||null));
+    sheet.querySelectorAll('[data-pl="close"]').forEach(b=>b.addEventListener("click",closeSheet));
+    sheet.querySelector('[data-pl="save"]').addEventListener("click",()=>{
+      saveDraftPlan({onboarded:true}); closeSheet(); settingsTab="manual"; render(); document.getElementById("screen").scrollTop=0; toast("New targets saved");
+    });
+  }
+  mount();
+}
+/* Shown on Today to people who skipped setup: the numbers they see aren't theirs yet. */
+function setupNudge(){
+  if(!onStandard() || !store.get("onboarded") || store.get("nudgeOff") || state.date!==todayKey()) return "";
+  return `<div class="nudge"><button class="nudge-go pressable" data-act="setup"><span class="sg-ico">${ICONS.spark(18)}</span>
+    <span class="sg-t">Get your own targets<small>These are standard numbers. Answer three questions and we'll work out yours.</small></span></button>
+    <button class="nudge-x" data-act="hideNudge" aria-label="Hide">${ICONS.x(15)}</button></div>`;
 }
 
 /* ───────────────── RENDER: Profile (targets + account) ───────────────── */
@@ -1191,9 +1335,10 @@ function savedMealsCard(){
 }
 function renderSettings(){
   const T=state.targets;
+  if(settingsTab===null){ settingsTab=onStandard()?"calc":"manual"; if(settingsTab==="calc") startDraft(); }
   const tabBtns=`<div class="seg" role="tablist">
     <button class="${settingsTab==="manual"?"on":""}" role="tab" aria-selected="${settingsTab==="manual"}" data-act="stab" data-st="manual">Edit numbers</button>
-    <button class="${settingsTab==="calc"?"on":""}" role="tab" aria-selected="${settingsTab==="calc"}" data-act="stab" data-st="calc">Recalculate</button>
+    <button class="${settingsTab==="calc"?"on":""}" role="tab" aria-selected="${settingsTab==="calc"}" data-act="stab" data-st="calc">Work it out for me</button>
   </div>`;
 
   let body;
@@ -1203,14 +1348,14 @@ function renderSettings(){
     body=`
       ${rows.map(([k,l,u,c])=>`<div class="tgt-row"><label for="tf_${k}"><span class="dot" style="background:${c}"></span>${l}</label>
         <input id="tf_${k}" class="num" type="number" inputmode="decimal" min="0" data-tf="${k}" value="${val(k)}"><span class="u">${u}</span></div>`).join("")}
-      <div class="hint" style="margin:10px 0 4px">"You burn about" is your maintenance. Your energy balance on Today is measured against it.</div>
+      <div class="hint" style="margin:10px 0 4px">"You burn about" ${state.profile?"is worked out from your details. ":"is an estimate. "}Your energy balance on Today is measured against it.</div>
       <div id="calCheck" class="num hint" style="text-align:center;margin:8px 0 14px"></div>
       <button class="btn-primary pressable" data-act="saveTargets">${ICONS.check(17)} Save targets</button>
-      <button class="btn-ghost pressable" data-act="resetTargets">${ICONS.rotate(13)} Reset to standard targets</button>`;
+      <button class="btn-ghost pressable" data-act="resetTargets">${ICONS.rotate(13)} ${state.profile?"Go back to the numbers MacroLog worked out":"Reset to standard targets"}</button>`;
   } else {
     body=`<div id="pfBox">${profileForm()}</div>
-      <button class="btn-primary pressable" data-act="doRecalc">${ICONS.spark(17)} Calculate my targets</button>
-      <p class="hint" style="text-align:center;margin-top:12px">Uses the Mifflin-St Jeor formula. Estimates only, not medical advice.</p>`;
+      <button class="btn-primary pressable" data-act="doRecalc">${ICONS.spark(17)} Work out my targets</button>
+      <p class="hint" style="text-align:center;margin-top:12px">You'll see the new numbers before anything changes.</p>`;
   }
 
   const u=state.user;
@@ -1220,7 +1365,7 @@ function renderSettings(){
         <div style="min-width:0"><div class="acct-name">${esc(u.name||"Signed in")}</div><div class="acct-email">${esc(u.email||"")}</div></div>
       </div>`:""}
       <div class="goal-strip" ${u?"":'style="margin-top:0"'}>
-        <div class="gs"><b>${esc(GOAL_LABEL[goal()])}</b><span>Goal</span></div>
+        <div class="gs"><b>${onStandard()?"Not set":esc(GOAL_LABEL[goal()])}</b><span>Goal</span></div>
         <div class="gs"><b class="num">${fmt(T.calories)}</b><span>kcal a day</span></div>
         <div class="gs"><b class="num" style="color:var(--protein-ink)">${T.protein}g</b><span>protein</span></div>
       </div>
@@ -1259,8 +1404,8 @@ function renderSettings(){
     document.querySelectorAll("[data-tf]").forEach(inp=>inp.addEventListener("input",updateCalCheck));
   } else {
     const box=document.getElementById("pfBox");
-    const rer=()=>{ box.innerHTML=profileForm(); bindProfileForm(box, rer); };
-    bindProfileForm(box, rer);
+    const rer=()=>{ box.innerHTML=profileForm(); bindForm(box, rer); };
+    bindForm(box, rer);
   }
 }
 function updateCalCheck(){
@@ -1270,7 +1415,8 @@ function updateCalCheck(){
   const el=document.getElementById("calCheck");
   if(!el) return;
   el.innerHTML=`Your macros add up to <b style="color:var(--ink2)">${fmt(macroCal)} kcal</b>`+
-    (Math.abs(macroCal-calTgt)>60?` · <span style="color:var(--fats-ink)">calorie target is ${fmt(calTgt)}</span>`:"");
+    (Math.abs(macroCal-calTgt)>60?` · <span style="color:var(--fats-ink)">calorie target is ${fmt(calTgt)}</span>
+      <button class="fit-btn pressable" data-act="fitMacros">Fit carbs and fats to ${fmt(calTgt)} kcal</button>`:"");
 }
 
 /* ───────────────── master render ───────────────── */
@@ -1378,7 +1524,7 @@ let sheetGen=0, sheetCleanup=null;
 function runSheetCleanup(){ if(sheetCleanup){ const f=sheetCleanup; sheetCleanup=null; try{ f(); }catch(e){} } }
 function openSheet(html, cls){ runSheetCleanup(); sheetGen++; sheet.className="sheet"+(cls?" "+cls:""); sheet.innerHTML=html; scrim.classList.add("on"); }
 function closeSheet(){ runSheetCleanup(); sheetGen++; scrim.classList.remove("on"); }
-scrim.addEventListener("click", e=>{ if(e.target===scrim) closeSheet(); });
+scrim.addEventListener("click", e=>{ if(e.target===scrim && !sheet.classList.contains("setup")) closeSheet(); });   // a stray tap shouldn't throw setup away
 
 /* Downscale a photo on-device before upload (fast, keeps the request small). */
 function resizeImage(file, max=1024, q=0.82){
@@ -1993,7 +2139,7 @@ async function logout(){
 document.getElementById("app").addEventListener("click", e=>{
   const el=e.target.closest("[data-act]"); if(!el) return;
   const a=el.dataset.act;
-  if(a==="tab"){ state.tab=el.dataset.tab; render(); document.getElementById("screen").scrollTop=0; }
+  if(a==="tab"){ state.tab=el.dataset.tab; settingsTab=null; render(); document.getElementById("screen").scrollTop=0; }
   else if(a==="shift"){ if(el.disabled) return; const d=new Date(state.date+"T00:00"); d.setDate(d.getDate()+parseInt(el.dataset.d)); const k=fmtKey(d); if(k>todayKey()) return; state.date=k; loadDay(); render(); }
   else if(a==="add"){ openAdd(el.dataset.meal); }
   else if(a==="quickAdd"){ openAdd(state.date===todayKey()?mealForNow():lastMeal, "photo"); }
@@ -2010,14 +2156,21 @@ document.getElementById("app").addEventListener("click", e=>{
   else if(a==="copyPrev"){ copyDay(dayShift(state.date,-1)); }
   else if(a==="water"){ const k="water:"+state.date; const n=Math.max(0,Math.min(30,(+store.get(k)||0)+parseInt(el.dataset.d))); store.set(k,n); render(); }
   else if(a==="saveWeight"){
-    const v=parseFloat(document.getElementById("wtIn").value);
-    if(!(v>=20 && v<=400)){ toast("Enter a weight between 20 and 400 kg"); return; }
-    const w={...(store.get("weights")||{})}; w[todayKey()]=round(v); store.set("weights",w); render(); toast("Weight saved");
+    const v=wKg(parseFloat(document.getElementById("wtIn").value));
+    if(!(v>=20 && v<=400)){ toast(wUnit()==="lb"?"Enter a weight between 44 and 880 lb":"Enter a weight between 20 and 400 kg"); return; }
+    const w={...(store.get("weights")||{})}; w[todayKey()]=v; store.set("weights",w); render(); toast("Weight saved");
   }
   else if(a==="logout"){ logout(); }
   else if(a==="deleteAcct"){ openDeleteAccount(); }
   else if(a==="suggest"){ openSuggest(); }
-  else if(a==="stab"){ settingsTab=el.dataset.st; if(settingsTab==="calc") draft={...BLANK_PROFILE, ...(state.profile||{})}; renderSettings(); }
+  else if(a==="stab"){ settingsTab=el.dataset.st; if(settingsTab==="calc") startDraft(); renderSettings(); }
+  else if(a==="setup"){ openOnboarding(); }
+  else if(a==="hideNudge"){ store.set("nudgeOff",true); render(); }
+  else if(a==="fitMacros"){
+    const f=k=>document.querySelector(`[data-tf="${k}"]`), cal=parseFloat(f("calories").value)||0;
+    const pr=Math.min(parseFloat(f("protein").value)||0, Math.floor(cal/4)), r=MacroPlan.split(cal, pr);
+    f("protein").value=pr; f("carbs").value=r.carbs; f("fats").value=r.fats; updateCalCheck();
+  }
   else if(a==="saveTargets"){
     const g=k=>parseFloat(document.querySelector(`[data-tf="${k}"]`).value)||0;
     const t={calories:g("calories"),protein:g("protein"),carbs:g("carbs"),fats:g("fats"),fiber:g("fiber")};
@@ -2030,13 +2183,12 @@ document.getElementById("app").addEventListener("click", e=>{
     toast("Targets saved");
     state.tab="today"; render(); document.getElementById("screen").scrollTop=0;
   }
-  else if(a==="resetTargets"){ state.targets={...DEFAULT_TARGETS}; state.maintenance=DEFAULT_MAINTENANCE; store.set("targets",state.targets); store.set("maintenance",state.maintenance); renderSettings(); }
-  else if(a==="doRecalc"){
-    const prof=readDraft();
-    if(!prof){ const e=document.getElementById("pfErr"); if(e) e.textContent="Please pick an option for sex and fill in age, height and weight."; return; }
-    applyProfile(prof);
-    settingsTab="manual"; renderSettings(); toast("New targets saved");
+  else if(a==="resetTargets"){
+    if(state.profile){ const d=MacroPlan.fromProfile(state.profile); delete d.proteinOwn; applyPlan(d); toast("Back to the numbers we worked out"); }
+    else { state.targets={...DEFAULT_TARGETS}; state.maintenance=DEFAULT_MAINTENANCE; store.setAll({targets:state.targets, maintenance:state.maintenance}); }
+    renderSettings();
   }
+  else if(a==="doRecalc"){ if(showErrors(document.getElementById("pfBox"), FIELDS)) openPlanSheet(); }
 });
 
 /* ───────────────── boot ───────────────── */
