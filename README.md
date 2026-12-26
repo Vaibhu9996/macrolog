@@ -7,6 +7,7 @@ A calorie and macro tracker made for Indian meals. Google sign-in, per-user clou
 ```
 index.html           → page shell (no build step)
 app.js / app.css     → the app itself
+plan.js              → works out calories, protein, carbs, fats and fiber from a person's details (sources in the file)
 privacy.html, terms.html, legal.css → policy pages
 manifest.webmanifest, icons/        → home-screen app icon and metadata
 vercel.json          → security headers (CSP etc.) and the /ads.txt route
@@ -77,6 +78,14 @@ Visit your URL → **Continue with Google**. On iPhone: Safari → **Share → A
 Share the same URL with anyone you want to use it — they sign in with their own Google account and get their own private log.
 
 ---
+
+## How targets are worked out
+Setup asks for goal, sex, age, height, weight and activity, and nothing about nutrition. `plan.js` does the rest:
+- **Calories:** Mifflin-St Jeor resting burn × activity, minus or plus a daily amount for the goal. Never under 1,200 (women) or 1,500 (men), never faster than 1% of body weight a week, and no cut at all for someone under BMI 18.5.
+- **Protein:** 1.0 to 1.8 g per kg depending on goal and activity, at least 1.2 from age 65, counting weight only up to BMI 30, and at most 35% of calories.
+- **Fats** about 27% of calories, **carbs** the rest, **fiber** 14 g per 1,000 kcal.
+
+People can change calories and protein on the plan screen or in **Profile → Daily targets**. Their own protein choice is kept when targets are worked out again. Existing targets never change until the person saves new ones. Published sources for every figure are listed at the top of `plan.js`; tests are in `test/plan.test.mjs`.
 
 ## Photo estimates
 In **Add → Photo**, take or choose a picture. It's sent to Claude's vision model, which returns a name, portion, calories and macros that pre-fill the form. Add a hint ("2 idlis with coconut chutney") to sharpen it, and **edit every value before saving**. A photo can't see hidden oil or exact portions, so treat it as a strong starting point, not a measurement. Each analysis costs a fraction of a rupee on your Anthropic account.
